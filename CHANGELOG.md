@@ -32,6 +32,8 @@ All notable changes to this project are documented here. The format follows
 - Remote computer viewer `applyFloatLayout()` computes unzoomed bounds mathematically without clearing `style.transform`, avoiding synchronous forced reflows while zoomed.
 - Remote computer trackpad help sheet (`#bsHelpSheet`) focuses `#bsHelpClose` when opened, traps `Tab` inside the sheet, closes only the help sheet on `Escape`, and returns focus to `#bsHelp`.
 - Chats drawer no longer flashes `Loading…` above **Other chats (read-only)** during silent background refreshes (only shown on initial empty load or active scroll pagination).
+- Scheduled-job reports over 4,000 characters are no longer truncated by Hermes core before reaching Hermes Mini (`MiniBridgeAdapter.splits_long_messages = True`, keeping Hermes Mini's own 60,000-character cap).
+- Inline images, clickable file download cards, and audio players in `MEDIA:` replies now render immediately during the word-by-word reply reveal instead of being flattened to plain text until reload.
 
 ## [0.4.0] — 2026-11-27
 

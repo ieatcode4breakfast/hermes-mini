@@ -1525,5 +1525,19 @@ assert.equal(document.activeElement, helpBtn);
         self.assertIn("unzoomedRect(canvas.getBoundingClientRect(), canvas.style.transform)", body)
 
 
+class RevealMediaPreservationTest(unittest.TestCase):
+    """Buffered word-by-word reveal must preserve MEDIA: file/audio cards and image slots."""
+
+    def test_reveal_converts_media_tags_before_word_splitting_and_preserves_child_nodes(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        reveal = app.split("function startStreamingReveal(", 1)[1].split("function finishTurn()", 1)[0]
+        self.assertIn("inlineMediaTags(stage);", reveal)
+        self.assertIn('node.classList.contains("md-media-slot")', reveal)
+        self.assertIn('node.classList.contains("file-attach")', reveal)
+        self.assertIn('node.classList.contains("audio-card")', reveal)
+        self.assertIn("span.replaceWith(...span.childNodes);", reveal)
+        self.assertIn("node._fallbackToFile", reveal)
+
+
 if __name__ == "__main__":
     unittest.main()

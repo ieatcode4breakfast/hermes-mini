@@ -3620,6 +3620,7 @@ function audioCard(path, name) {
   const card = el("div", "audio-card loading-meta");
   const fallBack = () => {
     if (card.isConnected) card.replaceWith(fileCard(path, name));
+    else card._fallbackToFile = () => { if (card.isConnected) card.replaceWith(fileCard(path, name)); };
   };
   card.dataset.fileSrc = path;
   card.title = name;
@@ -4468,6 +4469,7 @@ function startStreamingReveal(turn, fullText) {
   const stage = document.createElement("div");
   stage.insertAdjacentHTML("beforeend", renderMarkdown(rendered));
   enhance(stage);
+  inlineMediaTags(stage);
 
   const ATOMIC_TAGS = new Set(["PRE", "TABLE", "HR", "IMG", "VIDEO", "AUDIO", "SVG", "IFRAME", "BUTTON"]);
   const steps = [];
@@ -4516,10 +4518,14 @@ function startStreamingReveal(turn, fullText) {
       ATOMIC_TAGS.has(node.tagName)
       || node.classList.contains("code-block")
       || node.classList.contains("table-wrap")
+      || node.classList.contains("md-media-slot")
+      || node.classList.contains("file-attach")
+      || node.classList.contains("audio-card")
     ) {
       steps.push(() => {
         node.classList.add("reveal-chunk-in");
         getParent().append(node);
+        if (typeof node._fallbackToFile === "function") node._fallbackToFile();
       });
       return;
     }
@@ -4591,7 +4597,7 @@ function startStreamingReveal(turn, fullText) {
   const unwrapWords = () => {
     if (unwrapTimer) { clearTimeout(unwrapTimer); unwrapTimer = 0; }
     for (const span of wordSpans) {
-      if (span.isConnected) span.replaceWith(document.createTextNode(span.textContent || ""));
+      if (span.isConnected) span.replaceWith(...span.childNodes);
     }
     wordSpans.length = 0;
     if (content.isConnected) content.normalize();
