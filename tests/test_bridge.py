@@ -356,3 +356,32 @@ class SessionStoreBridgeTest(RegistryTestCase):
         self.assertEqual(res["chat_id"], "side-1")
         self.assertEqual(res["message_id"], "77")
         self.assertEqual(len(appended), 1)
+
+    def test_adapter_declares_splits_long_messages_and_max_len(self):
+        import types
+
+        gateway_mod = types.ModuleType("gateway")
+        config_mod = types.ModuleType("gateway.config")
+        platforms_mod = types.ModuleType("gateway.platforms")
+        base_mod = types.ModuleType("gateway.platforms.base")
+
+        class FakeBaseAdapter:
+            splits_long_messages = False
+
+            def __init__(self, config=None, platform=None):
+                self.config = config
+                self.platform = platform
+
+        config_mod.Platform = lambda name: name
+        base_mod.BasePlatformAdapter = FakeBaseAdapter
+        base_mod.SendResult = dict
+        self._install_fake_modules({
+            "gateway": gateway_mod,
+            "gateway.config": config_mod,
+            "gateway.platforms": platforms_mod,
+            "gateway.platforms.base": base_mod,
+        })
+        bridge = load_module("hermes_mini_bridge_adapter_flags", BRIDGE)
+        adapter_cls = bridge._adapter_class()
+        self.assertIs(adapter_cls.splits_long_messages, True)
+        self.assertEqual(adapter_cls.MAX_MESSAGE_LENGTH, bridge.MAX_LEN)

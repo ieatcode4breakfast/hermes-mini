@@ -235,6 +235,7 @@ def _adapter_class():
         """Outbound only: ``send`` stores into the target app chat. Never produces inbound messages."""
 
         MAX_MESSAGE_LENGTH = MAX_LEN
+        splits_long_messages = True
 
         def __init__(self, config):
             super().__init__(config=config, platform=Platform(PLATFORM))
