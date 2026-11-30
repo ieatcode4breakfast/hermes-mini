@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-01
+
 ### Added
 
 - Collapsible **Other chats (read-only)** section at the bottom of the chats panel (PR #1, with follow-up single-row layout and compact platform/age pills like `Discord (23d)`): lists chats from other Hermes surfaces (Telegram, Discord, CLI, Slack, WhatsApp, Signal, Matrix, Email, Desktop, App) 20 per page with **Show more**, opens them strictly read-only over REST without touching `/seen`, Inbox, or the app-chat registry, and hides automatically when none exist.
@@ -39,6 +41,7 @@ All notable changes to this project are documented here. The format follows
 - Chats drawer no longer flashes `Loading…` above **Other chats (read-only)** during silent background refreshes (only shown on initial empty load or active scroll pagination).
 - Scheduled-job reports over 4,000 characters are no longer truncated by Hermes core before reaching Hermes Mini (`MiniBridgeAdapter.splits_long_messages = True`, keeping Hermes Mini's own 60,000-character cap).
 - Inline images, clickable file download cards, and audio players in `MEDIA:` replies now render immediately during the word-by-word reply reveal instead of being flattened to plain text until reload.
+- Straight-up immediate replies (without tool calls) now run the smooth word-by-word reveal instead of snapping in, and pauses after an opening interim message softly re-show the waiting dots and **Thinking…** until streaming resumes or the activity tracker starts.
 - Turn lifecycle & background recovery (`dashboard/plugin_api.py`, `dashboard/activity.js`, `dashboard/app.js`):
   - Added an optional `stop_reason` (`"user"`, `"interrupted"`, or `"error"`) to persisted activity trees so orphaned turns reconciled on the server or aborted/cancelled server completions without user input render as **Interrupted** with *"Response interrupted (connection or process restarted)"* instead of falsely saying **Stopped** / *"You stopped this response"*, while persisted `failed_turn` closures record `"error"` and legacy records remain compatible.
   - Preserved live activity traces across backgrounding and reconnects: newly created `running` trees persist immediately with a provisional request title before narration steps arrive, `seedInflight()` adopts `inflight.turn_id` and `message.start` adopts a missing `turn_id` without abandoning a restored active tree, `restoreLiveTree()` and `onVisibilityChange()` rearm the heartbeat poll timer, and aborted/failed `/narrate` requests while hidden keep `dirty = true` for retry on return.
