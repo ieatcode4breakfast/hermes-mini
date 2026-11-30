@@ -1030,16 +1030,18 @@ class ClarifyDictationTest(unittest.TestCase):
         self.assertIn("dictationInsert(before, text, after)", finish)
 
 
-class MobileZoomAndViewportTest(unittest.TestCase):
-    """A7: Viewport allows pinch-zoom (WCAG 1.4.4) and tracks visualViewport height for --app-h."""
+class MobileZoomLockTest(unittest.TestCase):
+    """The PWA shell locks mobile pinch/double-tap zoom while keeping single-finger scrolling, viewer zoom, and visualViewport height."""
 
-    def test_viewport_allows_zoom_and_app_height_uses_visual_viewport(self):
+    def test_viewport_and_root_disallow_page_zoom_and_use_visual_viewport(self):
         html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        css = (DASHBOARD / "style.css").read_text(encoding="utf-8")
         viewport = html[html.index('<meta name="viewport"'):html.index(">", html.index('<meta name="viewport"')) + 1]
-        self.assertNotIn("maximum-scale=1", viewport)
-        self.assertNotIn("user-scalable=no", viewport)
+        self.assertIn("maximum-scale=1", viewport)
+        self.assertIn("user-scalable=no", viewport)
+        self.assertIn("touch-action: pan-x pan-y;", css)
         self.assertIn("window.visualViewport", html)
-        self.assertIn('--app-h', html)
+        self.assertIn("--app-h", html)
 
 
 class NewChatMainPromotionTest(unittest.TestCase):
