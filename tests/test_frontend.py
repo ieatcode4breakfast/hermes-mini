@@ -2200,5 +2200,16 @@ assert.ok(revoked.includes("blob:https://app.test/1"));
         self.assertEqual(run.returncode, 0, run.stderr)
 
 
+class StreamingFeelPolishTest(unittest.TestCase):
+    """Straight-up immediate replies fade in, and pauses after opening text re-show Thinking dots."""
+
+    def test_immediate_reply_reveals_and_stream_pause_shows_thinking(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("const shouldReveal = Boolean(buffered) || activity.hasActiveTree() || !hadVisibleText;", app)
+        self.assertIn("function scheduleStreamPauseThinking(turn)", app)
+        self.assertIn("scheduleStreamPauseThinking(turn);", app)
+        self.assertIn("if (turn.pauseTimer) clearTimeout(turn.pauseTimer);", app)
+
+
 if __name__ == "__main__":
     unittest.main()

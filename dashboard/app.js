@@ -459,8 +459,10 @@ function clearLog({ keepDictation = false } = {}) {
   hideJumpButton(true);
   if (state.turn) {
     if (state.turn.timer) clearTimeout(state.turn.timer);
+    if (state.turn.pauseTimer) clearTimeout(state.turn.pauseTimer);
     if (state.turn.raf) cancelAnimationFrame(state.turn.raf);
     state.turn.timer = 0;
+    state.turn.pauseTimer = 0;
     state.turn.raf = 0;
     state.turn = null;
   }
@@ -4432,6 +4434,8 @@ function ensureTurn() {
       text: "",
       raf: 0,
       timer: 0,
+      pauseTimer: 0,
+      pauseThinking: false,
       lastPaint: 0,
       lastPaintMs: 0,
       wordFadeDisabled: false,
@@ -4503,6 +4507,62 @@ function applyLiveWordFade(turn) {
   walk(turn.content);
 }
 
+const STREAM_PAUSE_THINKING_MS = 900;
+
+function syncTurnStatus(turn) {
+  if (!turn || !turn.status) return;
+  const treeHidesWait = Boolean(
+    state.streaming
+    && typeof activity !== "undefined"
+    && activity.hasActiveTree()
+    && !turn.text
+    && !(turn.narrationVisible && turn.narration.textContent)
+  );
+  const hasText = Boolean(turn.text && turn.text.trim());
+  const showPauseWait = Boolean(
+    state.streaming
+    && !treeHidesWait
+    && hasText
+    && turn.pauseThinking
+    && !(typeof activity !== "undefined" && activity.hasActiveTree())
+    && !(turn.narrationVisible && turn.narration.textContent)
+  );
+  const hideDotsForText = hasText && !showPauseWait && !(turn.narrationVisible && turn.narration.textContent);
+  turn.status.hidden = !state.streaming || treeHidesWait || hideDotsForText;
+  turn.row.hidden = treeHidesWait;
+  if (!turn.narrationVisible) {
+    if (state.streaming && !treeHidesWait && (!hasText || showPauseWait)) {
+      if (turn.narration.textContent !== "Thinking…" || turn.narration.hidden) {
+        turn.narration.textContent = "Thinking…";
+        turn.narration.classList.remove("reveal-word");
+        void turn.narration.offsetWidth;
+        turn.narration.classList.add("reveal-word");
+      }
+      turn.narration.hidden = false;
+    } else {
+      turn.narration.textContent = "";
+      turn.narration.hidden = true;
+    }
+  } else {
+    turn.narration.hidden = !turn.narration.textContent;
+  }
+}
+
+function scheduleStreamPauseThinking(turn) {
+  if (!turn) return;
+  if (turn.pauseTimer) clearTimeout(turn.pauseTimer);
+  turn.pauseThinking = false;
+  turn.pauseTimer = setTimeout(() => {
+    turn.pauseTimer = 0;
+    if (!state.streaming || state.turn !== turn || !turn.text.trim()) return;
+    if (typeof activity !== "undefined" && activity.hasActiveTree()) return;
+    turn.pauseThinking = true;
+    const near = nearBottom();
+    syncTurnStatus(turn);
+    if (near) scrollToBottom(true);
+  }, STREAM_PAUSE_THINKING_MS);
+}
+
 const LIVE_FADE_MAX_CHARS = 2500;
 const LIVE_FADE_BUDGET_MS = 16;
 
@@ -4525,33 +4585,7 @@ function paintTurn(turn) {
         && turn.text.length <= LIVE_FADE_MAX_CHARS;
       if (canWordFade) applyLiveWordFade(turn);
     }
-    const treeHidesWait = Boolean(
-      state.streaming
-      && typeof activity !== "undefined"
-      && activity.hasActiveTree()
-      && !turn.text
-      && !(turn.narrationVisible && turn.narration.textContent)
-    );
-    const hasText = Boolean(turn.text && turn.text.trim());
-    const hideDotsForText = hasText && !(turn.narrationVisible && turn.narration.textContent);
-    turn.status.hidden = !state.streaming || treeHidesWait || hideDotsForText;
-    turn.row.hidden = treeHidesWait;
-    if (!turn.narrationVisible) {
-      if (state.streaming && !treeHidesWait && !hasText) {
-        if (turn.narration.textContent !== "Thinking…" || turn.narration.hidden) {
-          turn.narration.textContent = "Thinking…";
-          turn.narration.classList.remove("reveal-word");
-          void turn.narration.offsetWidth;
-          turn.narration.classList.add("reveal-word");
-        }
-        turn.narration.hidden = false;
-      } else {
-        turn.narration.textContent = "";
-        turn.narration.hidden = true;
-      }
-    } else {
-      turn.narration.hidden = !turn.narration.textContent;
-    }
+    syncTurnStatus(turn);
     if (!turn.text && !state.streaming) turn.row.remove();
     if (near) scrollToBottom(true);
   } finally {
@@ -4811,8 +4845,10 @@ function finishTurn() {
   if (turn) {
     if (turn.raf) cancelAnimationFrame(turn.raf);
     if (turn.timer) clearTimeout(turn.timer);
+    if (turn.pauseTimer) clearTimeout(turn.pauseTimer);
     turn.raf = 0;
     turn.timer = 0;
+    turn.pauseTimer = 0;
     turn.text = displayText(turn.text);
     turn.status.remove(); // the finished reply keeps only its text
     const streamingReveal = Boolean(turn.revealBuffered && turn.text && startStreamingReveal(turn, turn.text));
@@ -5118,6 +5154,7 @@ function onEvent(event) {
       // Assistant text has started: the narration line steps aside until the next tool round.
       hideNarration();
       turn.text += chunk.text;
+      scheduleStreamPauseThinking(turn);
       scheduleTurnPaint(turn);
       updateComposer();
       break;
@@ -5149,7 +5186,8 @@ function onEvent(event) {
       const seededTail = text && state.turn && state.turn.seeded &&
         squashSpace(displayText(state.turn.text)).endsWith(squashSpace(displayText(text)));
       if (text && !repeat && !seededTail) {
-        const shouldReveal = Boolean(buffered) || activity.hasActiveTree();
+        const hadVisibleText = Boolean(state.turn && state.turn.text && state.turn.text.trim());
+        const shouldReveal = Boolean(buffered) || activity.hasActiveTree() || !hadVisibleText;
         if (activity.hasActiveTree()) {
           activity.finalizeActiveForBubble({ rowEl: ensureTurn().row, matchText: displayText(text) });
         }
@@ -5471,8 +5509,10 @@ function sealSegment() {
 function closeTurnRow(turn) {
   if (turn.raf) cancelAnimationFrame(turn.raf);
   if (turn.timer) clearTimeout(turn.timer);
+  if (turn.pauseTimer) clearTimeout(turn.pauseTimer);
   turn.raf = 0;
   turn.timer = 0;
+  turn.pauseTimer = 0;
   const text = turn.text.trim();
   if (!text) {
     turn.row.remove(); // only the typing dots so far: nothing to keep
