@@ -1030,15 +1030,16 @@ class ClarifyDictationTest(unittest.TestCase):
         self.assertIn("dictationInsert(before, text, after)", finish)
 
 
-class MobileZoomLockTest(unittest.TestCase):
-    """The PWA shell locks mobile pinch/double-tap zoom while keeping single-finger scrolling and viewer zoom."""
+class MobileZoomAndViewportTest(unittest.TestCase):
+    """A7: Viewport allows pinch-zoom (WCAG 1.4.4) and tracks visualViewport height for --app-h."""
 
-    def test_viewport_and_root_disallow_page_zoom(self):
+    def test_viewport_allows_zoom_and_app_height_uses_visual_viewport(self):
         html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        css = (DASHBOARD / "style.css").read_text(encoding="utf-8")
-        self.assertIn("maximum-scale=1", html)
-        self.assertIn("user-scalable=no", html)
-        self.assertIn("touch-action: pan-x pan-y;", css)
+        viewport = html[html.index('<meta name="viewport"'):html.index(">", html.index('<meta name="viewport"')) + 1]
+        self.assertNotIn("maximum-scale=1", viewport)
+        self.assertNotIn("user-scalable=no", viewport)
+        self.assertIn("window.visualViewport", html)
+        self.assertIn('--app-h', html)
 
 
 class NewChatMainPromotionTest(unittest.TestCase):
@@ -1537,6 +1538,664 @@ class RevealMediaPreservationTest(unittest.TestCase):
         self.assertIn('node.classList.contains("audio-card")', reveal)
         self.assertIn("span.replaceWith(...span.childNodes);", reveal)
         self.assertIn("node._fallbackToFile", reveal)
+
+
+class Task2HardeningTest(unittest.TestCase):
+    """Tests for Task 2 fixes: SW caching (A3), dictation guards (A4), modal lifecycle (A7), clearLog (M1), ARIA (M6), probeAudio (B2)."""
+
+    def test_service_worker_splits_core_and_uses_cache_first_for_immutable_assets(self):
+        sw = (DASHBOARD / "sw.js").read_text(encoding="utf-8")
+        cache = re.search(r'const CACHE = "hermes-mini-v(\d+)";', sw)
+        self.assertIsNotNone(cache, "service worker must name its cache")
+        self.assertGreaterEqual(int(cache.group(1)), 130, "the cache version must be bumped for this change")
+        self.assertIn("const NETWORK_TIMEOUT_MS = 1200;", sw)
+        core = sw.split("const CORE = [", 1)[1].split("];", 1)[0]
+        optional = sw.split("const OPTIONAL_CORE = [", 1)[1].split("];", 1)[0]
+        self.assertIn('"modal.js"', core)
+        self.assertIn('"vendor/highlight/core.min.js"', core)
+        for moved in ("badge-96.png", "icon-512.png", "icon-maskable-512.png", "vendor/highlight/languages/rust.min.js", "vendor/highlight/languages/go.min.js"):
+            self.assertNotIn(f'"{moved}"', core)
+            self.assertIn(f'"{moved}"', optional)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_service_worker_fetch_uses_cache_first_for_vendor_and_network_first_for_app_js(self):
+        sw_path = (DASHBOARD / "sw.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+
+const listeners = {{}};
+const cached = new Map([
+  ["https://app.test/dashboard-plugins/hermes-mini/vendor/marked.esm.js", {{ ok: true, id: "cached-vendor" }}],
+  ["https://app.test/dashboard-plugins/hermes-mini/app.js", {{ ok: true, id: "cached-app" }}],
+]);
+const fetchCalls = [];
+let networkBehavior = "ok";
+
+globalThis.self = {{
+  location: {{ href: "https://app.test/dashboard-plugins/hermes-mini/sw.js", origin: "https://app.test" }},
+  addEventListener: (type, fn) => {{ listeners[type] = fn; }},
+  skipWaiting: async () => {{}},
+  clients: {{ claim: async () => {{}} }},
+}};
+globalThis.caches = {{
+  open: async () => ({{
+    match: async (req) => cached.get(typeof req === "string" ? req : req.url),
+    put: async (req, res) => {{ cached.set(typeof req === "string" ? req : req.url, res); }},
+  }}),
+}};
+globalThis.fetch = async (req, opts) => {{
+  const url = typeof req === "string" ? req : req.url;
+  fetchCalls.push({{ url, opts }});
+  if (networkBehavior === "fail") throw new Error("offline");
+  if (networkBehavior === "slow") return new Promise(() => {{}});
+  return {{ ok: true, id: "network-app", clone() {{ return {{ ...this }}; }} }};
+}};
+
+await import({json.dumps(sw_path)});
+
+// 1. Vendor asset is served cache-first without hitting network.
+let responded = null;
+listeners.fetch({{
+  request: {{ method: "GET", url: "https://app.test/dashboard-plugins/hermes-mini/vendor/marked.esm.js" }},
+  respondWith: (p) => {{ responded = p; }},
+}});
+assert.equal((await responded).id, "cached-vendor");
+assert.equal(fetchCalls.length, 0);
+
+// 2. Own app.js uses network-first with cache: "no-cache" and falls back to cache when offline.
+networkBehavior = "fail";
+listeners.fetch({{
+  request: {{ method: "GET", url: "https://app.test/dashboard-plugins/hermes-mini/app.js" }},
+  respondWith: (p) => {{ responded = p; }},
+}});
+assert.equal((await responded).id, "cached-app");
+assert.equal(fetchCalls[0].opts.cache, "no-cache");
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_modal_lifecycle_handles_inert_history_popstate_tab_trap_and_focus_return(self):
+        modal_path = (DASHBOARD / "modal.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+
+const docListeners = {{}};
+const winListeners = {{}};
+const historyCalls = [];
+let activeEl = null;
+
+function makeNode(tag, opts = {{}}) {{
+  return {{
+    tag,
+    disabled: Boolean(opts.disabled),
+    hidden: Boolean(opts.hidden),
+    isConnected: opts.isConnected ?? true,
+    attrs: {{}},
+    children: [],
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    hasAttribute(k) {{ return Object.hasOwn(this.attrs, k); }},
+    closest() {{ return null; }},
+    focus() {{ activeEl = this; }},
+    querySelectorAll() {{ return this.children; }},
+  }};
+}}
+
+const btn1 = makeNode("button");
+const btn2 = makeNode("button");
+const btnDisabled = makeNode("button", {{ disabled: true }});
+const trigger = makeNode("button");
+activeEl = trigger;
+
+const sheet = makeNode("div");
+sheet.children = [btn1, btnDisabled, btn2];
+const app = {{ inert: false }};
+
+globalThis.document = {{
+  get activeElement() {{ return activeEl; }},
+  addEventListener: (t, fn) => {{ docListeners[t] = fn; }},
+  removeEventListener: (t) => {{ delete docListeners[t]; }},
+  getElementById: () => null,
+  querySelector: (sel) => (sel === ".app" ? app : null),
+}};
+globalThis.window = {{
+  addEventListener: (t, fn) => {{ winListeners[t] = fn; }},
+  removeEventListener: (t) => {{ delete winListeners[t]; }},
+}};
+globalThis.history = {{
+  state: null,
+  pushState(state) {{ history.state = state; historyCalls.push(["push", state]); }},
+  back() {{
+    historyCalls.push(["back"]);
+    history.state = null;
+    winListeners.popstate({{ state: null, stopImmediatePropagation() {{}} }});
+  }},
+}};
+globalThis.requestAnimationFrame = (fn) => {{ fn(); return 1; }};
+
+const {{ createModalLifecycle }} = await import({json.dumps(modal_path)});
+let openedCount = 0;
+let closedCount = 0;
+const modal = createModalLifecycle({{
+  sheet,
+  historyKey: "hermesMiniTestModal",
+  fallbackFocus: trigger,
+  initialFocus: () => btn1,
+  onOpen: () => {{ openedCount += 1; }},
+  onClose: () => {{ closedCount += 1; }},
+}});
+
+await modal.open();
+assert.equal(openedCount, 1);
+assert.equal(app.inert, true);
+assert.equal(activeEl, btn1);
+assert.deepEqual(history.state, {{ hermesMiniTestModal: true }});
+
+// Tab wraps from last focusable to first and skips disabled button.
+activeEl = btn2;
+let prevented = false;
+docListeners.keydown({{ key: "Tab", shiftKey: false, preventDefault() {{ prevented = true; }}, stopPropagation() {{}} }});
+assert.equal(prevented, true);
+assert.equal(activeEl, btn1);
+
+// Shift+Tab wraps backwards from first to last.
+docListeners.keydown({{ key: "Tab", shiftKey: true, preventDefault() {{}}, stopPropagation() {{}} }});
+assert.equal(activeEl, btn2);
+
+// Escape closes, restores inert + focus, and consumes history entry.
+docListeners.keydown({{ key: "Escape", preventDefault() {{}}, stopPropagation() {{}} }});
+assert.equal(closedCount, 1);
+assert.equal(app.inert, false);
+assert.equal(activeEl, trigger);
+assert.ok(historyCalls.some((c) => c[0] === "back"));
+
+// Re-open and close via browser Back (popstate) without calling history.back().
+const backsBefore = historyCalls.filter((c) => c[0] === "back").length;
+await modal.open();
+history.state = null;
+winListeners.popstate({{ state: null, stopImmediatePropagation() {{}} }});
+assert.equal(closedCount, 2);
+assert.equal(app.inert, false);
+assert.equal(activeEl, trigger);
+assert.equal(historyCalls.filter((c) => c[0] === "back").length, backsBefore);
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_aria_improvements_in_index_and_model_picker(self):
+        html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="input" rows="1" placeholder="Message" aria-label="Message"', html)
+        head = html[html.index('<header class="topbar">'):html.index("</header>")]
+        btn_html = head[head.index('<button id="inboxBtn"'):head.index("</button>") + len("</button>")]
+        self.assertNotIn("<h1", btn_html)
+        self.assertNotIn('aria-live="polite"', btn_html)
+        self.assertIn('<h1 class="name" id="agentName">', head)
+        self.assertIn('<span id="status" class="status" aria-live="polite">', head)
+
+        model = (DASHBOARD / "model.js").read_text(encoding="utf-8")
+        self.assertIn('header.setAttribute("aria-expanded", "false");', model)
+        self.assertIn('header.setAttribute("aria-controls", bodyId);', model)
+        self.assertIn('header.setAttribute("aria-expanded", String(next));', model)
+
+        approvals = (DASHBOARD / "approvals.js").read_text(encoding="utf-8")
+        self.assertIn('from "./modal.js"', model)
+        self.assertIn('from "./modal.js"', approvals)
+
+    def test_clear_log_probe_audio_and_dictation_race_guards(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        clear_fn = app[app.index("function clearLog("):app.index("\nfunction lastLogBubbleRow")]
+        self.assertIn("clearTimeout(state.turn.timer)", clear_fn)
+        self.assertIn("cancelAnimationFrame(state.turn.raf)", clear_fn)
+        self.assertIn("connCards.clear();", clear_fn)
+
+        # probeAudio is cached once at module scope instead of per-card new Audio().
+        self.assertIn("const probeAudio = typeof Audio === \"function\"", app)
+        audio_card = app[app.index("audioMeta(path).then"):app.index("const ensureAudio = () =>")]
+        self.assertIn("!probeAudio || !probeAudio.canPlayType", audio_card)
+        self.assertNotIn("new Audio()", audio_card)
+
+        start_dict = app[app.index("async function startDictation() {"):app.index("\n  dictationStream = stream;")]
+        self.assertIn("if (dictationStarting ||", start_dict)
+        self.assertLess(start_dict.index("dictationStarting = true;"), start_dict.index("getUserMedia({ audio: true })"))
+        self.assertIn("sid === state.liveSid", start_dict)
+        self.assertIn("els.micBtn.isConnected", start_dict)
+        self.assertIn("stream.getTracks().forEach", start_dict)
+
+        start_card = app[app.index("async function startCardDictation(ui) {"):app.index("\n  session.stream = stream;")]
+        self.assertIn("if (cardDictation !== session || session.discarded || !input.isConnected)", start_card)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_clear_log_and_dictation_guards_execute_cleanly_in_node(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        clear_fn = app[app.index("function clearLog("):app.index("\nfunction lastLogBubbleRow")]
+        start_dict = app[app.index("async function startDictation() {"):app.index("\nfunction stopDictation(")]
+        start_card = app[app.index("async function startCardDictation(ui) {"):app.index("\nfunction startCardVisualizer(")]
+
+        script = f"""
+import assert from "node:assert/strict";
+
+const clearedTimers = [];
+const cancelledRafs = [];
+const stoppedTracks = [];
+let getUserMediaCalls = 0;
+let resolveMic = null;
+
+globalThis.clearTimeout = (id) => {{ clearedTimers.push(id); }};
+globalThis.cancelAnimationFrame = (id) => {{ cancelledRafs.push(id); }};
+Object.defineProperty(globalThis, "navigator", {{
+  configurable: true,
+  value: {{
+    mediaDevices: {{
+      getUserMedia: () => {{
+        getUserMediaCalls += 1;
+        return new Promise((resolve) => {{ resolveMic = resolve; }});
+      }},
+    }},
+  }},
+}});
+globalThis.window = {{ MediaRecorder: class {{ addEventListener() {{}} start() {{}} }} }};
+globalThis.MediaRecorder = globalThis.window.MediaRecorder;
+globalThis.document = {{ activeElement: null }};
+
+const connCards = new Map([["op-1", {{ el: {{}} }}]]);
+const state = {{
+  expectSteerAck: true,
+  dictating: false,
+  transcribing: false,
+  resettingMain: false,
+  composerLocked: false,
+  readOnly: false,
+  liveSid: "s1",
+  turn: {{ timer: 11, raf: 22 }},
+}};
+const els = {{
+  log: {{ replaceChildren() {{}} }},
+  micBtn: {{ isConnected: true }},
+  input: {{ value: "", selectionStart: 0, selectionEnd: 0, blur() {{}} }},
+  dictateTimer: {{ textContent: "", classList: {{ remove() {{}} }} }},
+}};
+const emptyState = {{}};
+const activity = {{ clearLogState() {{}} }};
+const cancelActiveReveal = () => {{}};
+const cancelDictation = () => {{}};
+const endEdit = () => {{}};
+const cancelJumpScroll = () => {{}};
+const hideJumpButton = () => {{}};
+const isDictationSupported = () => true;
+const showPersistentToast = () => {{}};
+const captureDictationCaret = () => {{}};
+const releaseDictationMedia = () => {{}};
+const syncDictationUi = () => {{}};
+const startVisualizer = () => {{}};
+const updateDictationTimer = () => {{}};
+const syncCardMic = () => {{}};
+const startCardVisualizer = () => {{}};
+const releaseCardDictation = () => {{}};
+const stopCardDictation = () => {{}};
+const DICTATE_MAX_MS = 60000;
+let dictationStarting = false;
+let dictationDiscarded = false;
+let dictationSendAfter = false;
+let dictationStream = null;
+let dictationRecorder = null;
+let dictationChunks = [];
+let dictationDeadline = 0;
+let dictationTimerId = 0;
+let cardDictation = null;
+
+{clear_fn}
+{start_dict}
+{start_card}
+
+// 1. clearLog cancels timer and raf, clears state.turn, and clears connCards.
+clearLog({{ keepDictation: true }});
+assert.deepEqual(clearedTimers, [11]);
+assert.deepEqual(cancelledRafs, [22]);
+assert.equal(state.turn, null);
+assert.equal(connCards.size, 0);
+
+// 2. Concurrent startDictation is blocked by dictationStarting, and switching chat stops resolved tracks.
+const p1 = startDictation();
+const p2 = startDictation();
+assert.equal(getUserMediaCalls, 1);
+state.liveSid = "s2";
+resolveMic({{ getTracks: () => [{{ stop: () => stoppedTracks.push("t1") }}] }});
+await Promise.all([p1, p2]);
+assert.deepEqual(stoppedTracks, ["t1"]);
+assert.equal(dictationStarting, false);
+assert.equal(dictationStream, null);
+
+// 3. startCardDictation stops tracks immediately when input disconnects before getUserMedia resolves.
+const cardInput = {{ value: "", isConnected: true, blur() {{}} }};
+const cp = startCardDictation({{ input: cardInput, timer: {{ textContent: "", classList: {{ toggle() {{}} }} }} }});
+cardInput.isConnected = false;
+resolveMic({{ getTracks: () => [{{ stop: () => stoppedTracks.push("t2") }}] }});
+await cp;
+assert.deepEqual(stoppedTracks, ["t1", "t2"]);
+assert.equal(cardDictation, null);
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+
+class Task3PerformanceAndMemoryTest(unittest.TestCase):
+    """Tests for Task 3 fixes: streaming paint/highlight caps (A2), adaptive busy polling (M2), bounded mediaCache (M3)."""
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_md_skips_highlighting_unclosed_fences_only_while_streaming(self):
+        md_src = (DASHBOARD / "md.js").read_text(encoding="utf-8")
+        helper_src = md_src[md_src.index("function languageName("):md_src.index("// ---------- numeric table columns")]
+        renderer_src = md_src[md_src.index("    code({ text, lang, raw })"):md_src.index("    table(token)")]
+        marked_uri = (DASHBOARD / "vendor/marked.esm.js").resolve().as_uri()
+        hljs_uri = (DASHBOARD / "vendor/highlight/core.min.js").resolve().as_uri()
+        js_uri = (DASHBOARD / "vendor/highlight/languages/javascript.min.js").resolve().as_uri()
+        py_uri = (DASHBOARD / "vendor/highlight/languages/python.min.js").resolve().as_uri()
+
+        script = f"""
+import assert from "node:assert/strict";
+import {{ Marked }} from {json.dumps(marked_uri)};
+import hljs from {json.dumps(hljs_uri)};
+import jsLang from {json.dumps(js_uri)};
+import pyLang from {json.dumps(py_uri)};
+
+hljs.registerLanguage("javascript", jsLang);
+hljs.registerLanguage("python", pyLang);
+const escapeHtml = (v) => String(v).replace(/[&<>"']/g, (c) => ({{ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }}[c]));
+
+{helper_src}
+const codeRenderer = {{
+{renderer_src}
+}};
+const renderCode = (tok, streaming) => {{
+  streamingRender = streaming;
+  return codeRenderer.code(tok);
+}};
+
+const m = new Marked({{ gfm: true, breaks: true }});
+const tok = (src) => m.lexer(src).find((t) => t.type === "code");
+
+assert.equal(isClosedFence(tok("```javascript\\nconst x = 1;\\n").raw), false);
+assert.equal(isClosedFence(tok("```javascript\\nconst x = 1;\\n    ```\\n").raw), false);
+assert.equal(isClosedFence(tok("````javascript\\n```\\nconst x = 1;\\n").raw), false);
+assert.equal(isClosedFence(tok("~~~python\\ndef f(): pass\\n").raw), false);
+assert.equal(isClosedFence(tok("```javascript\\nconst x = 1;\\n```\\n").raw), true);
+assert.equal(isClosedFence(tok("````javascript\\n```\\nconst x = 1;\\n````").raw), true);
+assert.equal(isClosedFence(tok("    indented()\\n").raw), true);
+
+const unclosedJs = tok("```javascript\\nconst x = 1;\\n");
+const closedJs = tok("```javascript\\nconst x = 1;\\n```\\n");
+const unclosedOut = renderCode(unclosedJs, true);
+assert.ok(!unclosedOut.includes("hljs-keyword"), "streaming unclosed block must not be highlighted");
+assert.ok(unclosedOut.includes("language-javascript"));
+
+const closedOut = renderCode(closedJs, true);
+assert.ok(closedOut.includes("hljs-keyword"), "streaming closed block must be highlighted");
+
+const finalOut = renderCode(unclosedJs, false);
+assert.ok(finalOut.includes("hljs-keyword"), "non-streaming render highlights even unclosed blocks");
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_paint_turn_skips_word_fade_over_char_limit_or_16ms_budget(self):
+        app_src = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        fade_fn = app_src[app_src.index("function applyLiveWordFade(turn)"):app_src.index("\nconst LIVE_FADE_MAX_CHARS")]
+        paint_fn = app_src[app_src.index("const LIVE_FADE_MAX_CHARS"):app_src.index("\n// Streaming deltas arrive")]
+
+        script = f"""
+import assert from "node:assert/strict";
+
+let fakeNow = 1000;
+let renderCostMs = 2;
+Object.defineProperty(globalThis, "performance", {{
+  configurable: true,
+  value: {{ now: () => fakeNow }},
+}});
+
+function makeEl(tag, text = "") {{
+  const el = {{
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    className: "",
+    style: {{}},
+    hidden: false,
+    childNodes: [],
+    classList: {{ remove() {{}}, add() {{}} }},
+    set textContent(v) {{
+      if (v === "") this.childNodes = [];
+      else this.childNodes = [{{ nodeType: 3, parentNode: this, textContent: String(v), replaceWith(f) {{ replaceChild(this, f); }} }}];
+    }},
+    get textContent() {{ return this.childNodes.map((c) => c.textContent).join(""); }},
+    append(...items) {{
+      for (const item of items) {{
+        if (item.nodeType === 11) this.append(...item.childNodes);
+        else {{ item.parentNode = this; this.childNodes.push(item); }}
+      }}
+    }},
+    insertAdjacentHTML(_pos, html) {{
+      const p = makeEl("p", html);
+      p.parentNode = this;
+      this.childNodes.push(p);
+    }},
+    remove() {{}},
+  }};
+  if (text) el.textContent = text;
+  return el;
+}}
+function replaceChild(oldNode, frag) {{
+  const p = oldNode.parentNode;
+  const idx = p.childNodes.indexOf(oldNode);
+  const items = frag.nodeType === 11 ? frag.childNodes : [frag];
+  for (const item of items) item.parentNode = p;
+  p.childNodes.splice(idx, 1, ...items);
+}}
+
+globalThis.Node = {{ TEXT_NODE: 3, ELEMENT_NODE: 1 }};
+globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+globalThis.document = {{
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (t) => ({{ nodeType: 3, textContent: String(t), replaceWith(f) {{ replaceChild(this, f); }} }}),
+  createDocumentFragment: () => ({{ nodeType: 11, childNodes: [], append(...items) {{ this.childNodes.push(...items); }} }}),
+}};
+
+const state = {{ streaming: true }};
+const nearBottom = () => false;
+const scrollToBottom = () => {{}};
+const displayText = (t) => t;
+const renderMarkdown = (t) => {{ fakeNow += renderCostMs; return t; }};
+const enhance = () => {{}};
+const activity = {{ hasActiveTree: () => false }};
+
+{fade_fn}
+{paint_fn}
+
+const countRevealSpans = (node) => node.childNodes.reduce(
+  (acc, c) => acc + (c.className === "reveal-word" ? 1 : 0) + (c.childNodes ? countRevealSpans(c) : 0),
+  0,
+);
+const newTurn = (text) => ({{
+  content: makeEl("div"),
+  status: makeEl("div"),
+  row: makeEl("div"),
+  narration: makeEl("span"),
+  narrationVisible: false,
+  text,
+  lastPaintMs: 0,
+  wordFadeDisabled: false,
+}});
+
+// 1. Short streaming turn wraps words and stores lastPaintMs.
+const shortTurn = newTurn("hello world again");
+paintTurn(shortTurn);
+assert.equal(shortTurn.lastPaintMs, 2);
+assert.equal(shortTurn.wordFadeDisabled, false);
+assert.equal(countRevealSpans(shortTurn.content), 3);
+
+// 2. Long text (> 2500 chars) skips applyLiveWordFade while still rendering text.
+const longText = "word ".repeat(550); // 2750 chars
+const longTurn = newTurn(longText);
+paintTurn(longTurn);
+assert.equal(countRevealSpans(longTurn.content), 0);
+assert.equal(longTurn.content.textContent, longText);
+
+// 3. A paint slower than 16 ms disables applyLiveWordFade for subsequent paints of that turn.
+renderCostMs = 20;
+const slowTurn = newTurn("one two");
+paintTurn(slowTurn);
+assert.equal(slowTurn.lastPaintMs, 20);
+assert.equal(slowTurn.wordFadeDisabled, true);
+
+renderCostMs = 1;
+slowTurn.text = "one two three four";
+paintTurn(slowTurn);
+assert.equal(slowTurn.lastPaintMs, 1);
+assert.equal(countRevealSpans(slowTurn.content), 0);
+assert.equal(slowTurn.content.textContent, "one two three four");
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_poll_busy_chats_uses_adaptive_cadence_and_pauses_when_hidden(self):
+        app_src = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("setInterval(pollBusyChats", app_src)
+        vis_block = app_src[app_src.index('document.addEventListener("visibilitychange"'):app_src.index('window.addEventListener("online"')]
+        self.assertIn("stopBusyPoll();", vis_block)
+        self.assertIn("scheduleBusyPoll();", vis_block)
+
+        poll_block = app_src[app_src.index("const BUSY_POLL_ACTIVE_MS"):app_src.index("\n// ---------- Notifications")]
+
+        script = f"""
+import assert from "node:assert/strict";
+
+let nowMs = 100000;
+const RealDate = Date;
+globalThis.Date = class extends RealDate {{ static now() {{ return nowMs; }} }};
+
+let nextTimerId = 1;
+const timers = new Map();
+globalThis.setTimeout = (fn, delay) => {{
+  const id = nextTimerId++;
+  timers.set(id, {{ fn, delay }});
+  return id;
+}};
+globalThis.clearTimeout = (id) => {{ timers.delete(id); }};
+
+const doc = {{ hidden: false }};
+globalThis.document = doc;
+const state = {{ streaming: false, viewedId: "s-main" }};
+const drawerApi = {{ isOpen: () => true, busyCalls: [], setBusy(ids) {{ this.busyCalls.push([...ids]); }} }};
+let rpcSessions = [];
+let rpcCount = 0;
+const rpc = async () => {{ rpcCount += 1; return {{ sessions: rpcSessions }}; }};
+
+{poll_block}
+
+// 1. Initial boot while idle schedules 15 s.
+assert.deepEqual([...timers.values()].map((t) => t.delay), [15000]);
+
+// 2. Switching to streaming accelerates pending 15 s timer to 3 s immediately.
+state.streaming = true;
+accelerateBusyPoll();
+assert.deepEqual([...timers.values()].map((t) => t.delay), [3000]);
+
+// 3. Poll while streaming runs RPC and reschedules at 3 s.
+await pollBusyChats();
+assert.equal(rpcCount, 1);
+assert.deepEqual([...timers.values()].map((t) => t.delay), [3000]);
+
+// 4. Stopping stream stays at 3 s briefly for recent activity, then returns to 15 s when quiet.
+state.streaming = false;
+assert.equal(busyPollDelay(), 3000);
+nowMs += 15000;
+assert.equal(busyPollDelay(), 15000);
+await pollBusyChats();
+assert.deepEqual([...timers.values()].map((t) => t.delay), [15000]);
+
+// 5. Remote active session triggers 3 s cadence too.
+rpcSessions = [{{ session_key: "other", status: "working" }}];
+await pollBusyChats();
+assert.deepEqual(drawerApi.busyCalls.at(-1), ["other"]);
+assert.deepEqual([...timers.values()].map((t) => t.delay), [3000]);
+
+// 6. When document.hidden is true, timer stops, nothing is scheduled, and pollBusyChats skips RPC.
+doc.hidden = true;
+stopBusyPoll();
+assert.equal(timers.size, 0);
+const beforeHiddenRpc = rpcCount;
+await pollBusyChats();
+assert.equal(rpcCount, beforeHiddenRpc);
+assert.equal(timers.size, 0);
+
+// 7. Returning visible resumes scheduling.
+doc.hidden = false;
+scheduleBusyPoll();
+assert.equal(timers.size, 1);
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_media_cache_enforces_entry_and_byte_lru_caps_and_revokes_blob_urls(self):
+        app_src = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        cache_block = app_src[app_src.index("const MEDIA_CACHE_MAX_ENTRIES"):app_src.index("\nfunction mediaPaths(")]
+
+        script = f"""
+import assert from "node:assert/strict";
+
+const revoked = [];
+globalThis.URL = {{ revokeObjectURL: (u) => revoked.push(u) }};
+
+{cache_block}
+
+// 1. Default cache enforces 60-entry LRU limit and preserves Map has/get/set API.
+for (let i = 0; i < 60; i++) mediaCache.set(`p-${{i}}`, Promise.resolve(`data:image/png;base64,${{i}}`));
+assert.equal(mediaCache.size, 60);
+// Touch p-0 so p-1 becomes least recently used.
+assert.ok(mediaCache.get("p-0") instanceof Promise);
+mediaCache.set("p-60", Promise.resolve("data:image/png;base64,60"));
+assert.equal(mediaCache.size, 60);
+assert.equal(mediaCache.has("p-0"), true);
+assert.equal(mediaCache.has("p-1"), false);
+
+// 2. Byte cap (24 MB) evicts oldest resolved entries once exceeded.
+const bigCache = createMediaCache();
+const chunk10MB = "data:image/png;base64," + "A".repeat(10 * 1024 * 1024);
+await Promise.all([
+  bigCache.set("a", Promise.resolve(chunk10MB)).get("a"),
+  bigCache.set("b", Promise.resolve(chunk10MB)).get("b"),
+]);
+assert.equal(bigCache.size, 2);
+await bigCache.set("c", Promise.resolve(chunk10MB)).get("c");
+await Promise.resolve();
+assert.ok(bigCache.bytes <= 24 * 1024 * 1024);
+assert.equal(bigCache.has("a"), false);
+assert.equal(bigCache.has("b"), true);
+assert.equal(bigCache.has("c"), true);
+
+// 3. Evicting blob: URLs (both resolved and in-flight at eviction time) calls URL.revokeObjectURL.
+const small = createMediaCache({{ maxEntries: 2, maxBytes: 1024 }});
+let resolveInFlight = null;
+small.set("inflight", new Promise((r) => {{ resolveInFlight = r; }}));
+small.set("blob1", Promise.resolve("blob:https://app.test/1"));
+await small.get("blob1");
+// Touch blob1 so inflight is evicted when blob2 is added.
+small.get("blob1");
+small.set("blob2", Promise.resolve("blob:https://app.test/2"));
+assert.equal(small.has("inflight"), false);
+resolveInFlight("blob:https://app.test/late");
+await Promise.resolve();
+assert.ok(revoked.includes("blob:https://app.test/late"));
+
+// Now evict blob1 by touching blob2 and inserting blob3.
+small.get("blob2");
+small.set("blob3", "blob:https://app.test/3");
+assert.equal(small.has("blob1"), false);
+assert.ok(revoked.includes("blob:https://app.test/1"));
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
 
 
 if __name__ == "__main__":

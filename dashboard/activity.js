@@ -24,6 +24,7 @@ const PACKAGE_MIRROR_HOSTS = new Set(["pypi.org", "files.pythonhosted.org", "reg
 const CHEVRON_SVG = '<svg class="activity-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>';
 const LINK_ICON_SVG = '<svg class="activity-url-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.8 9.2a3.2 3.2 0 0 0 4.5.1l1.8-1.8a3.2 3.2 0 0 0-4.5-4.5L7.5 4.1"/><path d="M9.2 6.8a3.2 3.2 0 0 0-4.5-.1L2.9 8.5a3.2 3.2 0 0 0 4.5 4.5l1.1-1.1"/></svg>';
 const STOP_ICON_SVG = '<svg class="activity-stopped-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><line x1="3.8" y1="3.8" x2="12.2" y2="12.2"/></svg>';
+const VALID_STOP_REASONS = new Set(["user", "interrupted", "error"]);
 
 let treeSeq = 0;
 
@@ -711,6 +712,7 @@ export function createActivity(deps = {}) {
         ? tree.stepUrls.slice(0, 60).map((list) => (Array.isArray(list) ? list.slice(0, MAX_STEP_URLS) : []))
         : [],
       status: tree.status,
+      stop_reason: VALID_STOP_REASONS.has(tree.stopReason) ? tree.stopReason : null,
       started_at: Number(tree.startedAt) || 0,
       ended_at: Number(tree.endedAt) || 0,
       anchor_before_id: Number.isInteger(tree.anchorBeforeId) && tree.anchorBeforeId > 0 ? tree.anchorBeforeId : null,
@@ -720,14 +722,21 @@ export function createActivity(deps = {}) {
     };
   }
 
-  function saveTree(tree) {
+  function saveTree(tree, { forceEmpty = false } = {}) {
     const sid = (tree && tree.sid) || getStoredId();
     if (!sid || !api || !tree || !tree.id) return Promise.resolve();
     if (!tree.sid) tree.sid = sid;
     if (tree.saveEpoch === undefined) tree.saveEpoch = sessionEpoch.get(sid) || 0;
     if (isTreeCancelled(tree, sid)) return Promise.resolve();
-    if (!tree.steps.length && !tree.title && tree.status !== "stopped") return Promise.resolve();
+    if (!forceEmpty && !tree.steps.length && !tree.title && tree.status !== "stopped") {
+      if (tree.status !== "running") return Promise.resolve();
+    }
     const payload = serialize(tree);
+    if (!forceEmpty && !payload.title && tree.status === "running") {
+      payload.title = cleanPlaceholder(getRequestFor(sid)).slice(0, 80)
+        || cleanPlaceholder(tree.placeholder).slice(0, 80)
+        || "Working on your request";
+    }
     updateCacheRecord(sid, payload);
     const key = `${sid}\0${tree.id}`;
     const entry = saveQueues.get(key) || { pending: null, tree: null, inflight: null };
@@ -794,7 +803,7 @@ export function createActivity(deps = {}) {
     stoppedEl.hidden = true;
     bodyEl.append(stoppedEl);
 
-    const stoppedNoteEl = createElNode("div", "activity-stopped-note", "You stopped this response");
+    const stoppedNoteEl = createElNode("div", "activity-stopped-note", "");
     stoppedNoteEl.hidden = true;
 
     root.append(headBtn, bodyEl, stoppedNoteEl);
@@ -811,6 +820,7 @@ export function createActivity(deps = {}) {
     tree.bodyEl = bodyEl;
     tree.stepsEl = stepsEl;
     tree.stoppedEl = stoppedEl;
+    tree.stopLabelEl = stopLabel;
     tree.stoppedNoteEl = stoppedNoteEl;
     renderTreeDOM(tree);
     return root;
@@ -934,11 +944,19 @@ export function createActivity(deps = {}) {
 
     const showStopped = tree.status === "stopped";
     tree.stoppedEl.hidden = !showStopped;
-    const showNote = showStopped && tree.showStoppedNote;
+    if (tree.stopLabelEl) {
+      tree.stopLabelEl.textContent = tree.stopReason === "user" ? "Stopped" : "Interrupted";
+    }
+    const isInterrupted = tree.stopReason === "interrupted";
+    const isUserStop = tree.stopReason === "user";
+    const noteText = isUserStop
+      ? "You stopped this response"
+      : (isInterrupted ? "Response interrupted (connection or process restarted)" : "");
+    const showNote = showStopped && Boolean(noteText) && (isInterrupted || Boolean(tree.showStoppedNote));
     if (showNote) {
       const when = formatTime(tree.endedAt || tree.startedAt);
       tree.stoppedNoteEl.textContent = "";
-      tree.stoppedNoteEl.append(createElNode("span", "activity-stopped-label", "You stopped this response"));
+      tree.stoppedNoteEl.append(createElNode("span", "activity-stopped-label", noteText));
       if (when) {
         const timeEl = createElNode("time", "activity-stopped-time", ` ${when}`);
         tree.stoppedNoteEl.append(timeEl);
@@ -1015,7 +1033,10 @@ export function createActivity(deps = {}) {
 
   function fromSavedRecord(record, sid = "") {
     const treeSid = sid || "";
+    const stopReason = VALID_STOP_REASONS.has(record.stop_reason) ? record.stop_reason : null;
     const stoppedNoReply = record.status === "stopped" && !record.anchor_before_id && !record.anchor_before_match;
+    const showStoppedNote = record.status === "stopped"
+      && (stopReason === "interrupted" || (stopReason === "user" && stoppedNoReply));
     const steps = Array.isArray(record.steps) ? record.steps.slice() : [];
     const rawStepImgs = Array.isArray(record.step_images) ? record.step_images : [];
     const stepImages = steps.map((_, idx) => (Array.isArray(rawStepImgs[idx]) ? rawStepImgs[idx].slice(0, MAX_STEP_IMAGES) : []));
@@ -1036,8 +1057,9 @@ export function createActivity(deps = {}) {
       renderGen: 0,
       placeholder: "",
       status: record.status || "done",
-      collapsed: record.status === "done" || (record.status === "stopped" && !stoppedNoReply),
-      showStoppedNote: stoppedNoReply,
+      stopReason,
+      collapsed: record.status === "done" || (record.status === "stopped" && !showStoppedNote),
+      showStoppedNote,
       startedAt: Number(record.started_at) || 0,
       endedAt: Number(record.ended_at) || 0,
       anchorBeforeId: record.anchor_before_id || null,
@@ -1048,6 +1070,7 @@ export function createActivity(deps = {}) {
       thinking: "",
       activeTools: 0,
       dirty: false,
+      needsHeartbeat: false,
       inflight: false,
       timer: 0,
       lastCompletedAt: 0,
@@ -1079,7 +1102,10 @@ export function createActivity(deps = {}) {
       if (active !== tree || tree.status !== "running") return;
       if (isHidden()) return;
       if (tree.dirty && !tree.inflight) {
-        void requestTreeStep(tree, { force: false });
+        const forceEmpty = Boolean(tree.needsHeartbeat && !tree.events.length && !tree.thinking);
+        void requestTreeStep(tree, { force: forceEmpty });
+      } else if (tree.needsHeartbeat && !tree.inflight && heartbeatRemainingMs(tree) <= 0) {
+        void requestTreeStep(tree, { force: true });
       } else {
         scheduleCheck(tree, QUIET_POLL_MS);
       }
@@ -1148,12 +1174,17 @@ export function createActivity(deps = {}) {
     if (!api || active !== tree || tree.status !== "running" || tree.inflight) return;
     const events = tree.events.slice(-MAX_EVENTS);
     if (tree.thinking) events.push({ kind: "thinking", text: tree.thinking.slice(-400) });
-    if (!events.length && !force) return;
+    if (!events.length && !force) {
+      tree.dirty = false;
+      scheduleCheck(tree, QUIET_POLL_MS);
+      return;
+    }
     const elapsedSec = Math.max(0, Math.round((perfNow() - (tree.lastStepAt || perfNow())) / 1000));
     const callToken = tree.token;
     tree.inflight = true;
     tree.dirty = false;
     let addedStep = false;
+    let requestFailed = false;
     try {
       const stick = nearBottom();
       const data = await api(NARRATE_API, {
@@ -1195,7 +1226,10 @@ export function createActivity(deps = {}) {
         void saveTree(tree);
       }
     } catch {
-      if (force && callToken === tree.token && active === tree && tree.status === "running" && !addedStep) {
+      requestFailed = true;
+      if (isHidden() && callToken === tree.token && active === tree && tree.status === "running") {
+        tree.dirty = true;
+      } else if (force && callToken === tree.token && active === tree && tree.status === "running" && !addedStep) {
         if (pushStep(tree, fallbackHeartbeatStep(tree))) {
           renderTreeDOM(tree);
           void saveTree(tree);
@@ -1206,6 +1240,7 @@ export function createActivity(deps = {}) {
         tree.inflight = false;
         tree.lastCompletedAt = perfNow();
         if (active === tree && tree.status === "running") {
+          if (requestFailed && isHidden()) tree.dirty = true;
           scheduleCheck(tree, tree.dirty ? SETTLE_MS : QUIET_POLL_MS);
         }
       }
@@ -1244,6 +1279,7 @@ export function createActivity(deps = {}) {
       placeholder: cleanPlaceholder(label),
       seenStepCount: 0,
       status: "running",
+      stopReason: null,
       collapsed: true,
       showStoppedNote: false,
       startedAt: nowMs() / 1000,
@@ -1256,6 +1292,7 @@ export function createActivity(deps = {}) {
       thinking: "",
       activeTools: 0,
       dirty: false,
+      needsHeartbeat: false,
       inflight: false,
       timer: 0,
       lastCompletedAt: 0,
@@ -1274,6 +1311,7 @@ export function createActivity(deps = {}) {
       }
     }
     active = tree;
+    void saveTree(tree);
     return tree;
   }
 
@@ -1383,10 +1421,19 @@ export function createActivity(deps = {}) {
     }
     if (!tree.steps.length && !tree.title) {
       if (tree.el) tree.el.remove();
+      const sid = tree.sid || getStoredId();
+      const cached = sid && (sessionCache.get(sid) || []).some((t) => t.id === tree.id);
+      if (cached) {
+        tree.status = "done";
+        tree.stopReason = null;
+        tree.endedAt = nowMs() / 1000;
+        void saveTree(tree, { forceEmpty: true });
+      }
       return null;
     }
 
     tree.status = "done";
+    tree.stopReason = null;
     tree.collapsed = true;
     tree.showStoppedNote = false;
     tree.endedAt = nowMs() / 1000;
@@ -1451,7 +1498,7 @@ export function createActivity(deps = {}) {
     }
   }
 
-  function markStopped({ afterEl = null, afterText = "", afterRowId = null, showNote = true } = {}) {
+  function markStopped({ afterEl = null, afterText = "", afterRowId = null, showNote = true, stopReason = "user" } = {}) {
     const tree = active;
     if (!tree) return null;
     active = null;
@@ -1477,9 +1524,11 @@ export function createActivity(deps = {}) {
     if (afterText) tree.anchorAfterMatch = normalizeMatch(afterText);
     if (Number.isInteger(afterRowId) && afterRowId > 0) tree.anchorAfterId = afterRowId;
 
+    const cleanReason = VALID_STOP_REASONS.has(stopReason) ? stopReason : "user";
     tree.status = "stopped";
+    tree.stopReason = cleanReason;
     tree.collapsed = false;
-    tree.showStoppedNote = Boolean(showNote);
+    tree.showStoppedNote = cleanReason === "interrupted" ? true : Boolean(showNote);
     tree.endedAt = nowMs() / 1000;
     renderTreeDOM(tree);
     void saveTree(tree);
@@ -1509,6 +1558,12 @@ export function createActivity(deps = {}) {
 
   async function loadSessionTrees(sid) {
     if (!sid || !api) return [];
+    const inflight = [];
+    const prefix = `${sid}\0`;
+    for (const [key, entry] of saveQueues) {
+      if (key.startsWith(prefix) && entry.inflight) inflight.push(entry.inflight);
+    }
+    if (inflight.length) await Promise.allSettled(inflight);
     try {
       const data = await api(`${ACTIVITY_API}/${encodeURIComponent(sid)}`);
       const trees = Array.isArray(data?.trees) ? data.trees : [];
@@ -1549,16 +1604,29 @@ export function createActivity(deps = {}) {
     const restored = fromSavedRecord(runningRec, key || "");
     restored.collapsed = true;
     restored.showStoppedNote = false;
+    restored.stopReason = null;
+    restored.needsHeartbeat = true;
+    restored.dirty = !restored.steps.length;
     renderTreeDOM(restored);
     renderedIds.add(restored.id);
     if (logEl) {
+      // The history pass may already have placed this record (a running tree that already has an assistant row
+      // after it is drawn as done). Restoring the live copy must replace that node in place, not add a second one.
+      const dup = [...(logEl.children || [])]
+        .find((node) => node.dataset && node.dataset.treeId === String(runningRec.id)) || null;
       if (insertBefore && insertBefore.parentNode === logEl) {
         logEl.insertBefore(restored.el, insertBefore);
+      } else if (dup) {
+        logEl.insertBefore(restored.el, dup);
       } else {
         logEl.append(restored.el);
       }
+      if (dup) dup.remove();
     }
     active = restored;
+    if (restored.status === "running") {
+      scheduleCheck(restored, QUIET_POLL_MS);
+    }
     return restored;
   }
 
@@ -1568,8 +1636,8 @@ export function createActivity(deps = {}) {
   }
 
   function onVisibilityChange() {
-    if (!isHidden() && active && active.status === "running" && active.dirty && !active.inflight) {
-      scheduleCheck(active, 200);
+    if (!isHidden() && active && active.status === "running" && !active.timer && !active.inflight) {
+      scheduleCheck(active, active.dirty ? 200 : QUIET_POLL_MS);
     }
   }
 

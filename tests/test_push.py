@@ -141,5 +141,103 @@ class VapidSubjectTest(DisposableHome):
         self.assertEqual(headers["Content-Encoding"], "aes128gcm")
 
 
+class PushCacheAndClientTest(DisposableHome):
+    """A6: path-aware cache invalidation on HERMES_HOME change; M5: single reused httpx.Client in _drain."""
+
+    def setUp(self):
+        super().setUp()
+        self.push = load_push()
+
+    def test_subscriptions_and_muted_caches_invalidate_when_hermes_home_changes(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        sub = {
+            "endpoint": "https://fcm.googleapis.com/fcm/send/sub-a",
+            "keys": {"p256dh": "AAAA", "auth": "BBBB"},
+        }
+        self.push.add_subscription(sub)
+        self.push.set_muted("chat-a", True)
+        self.assertEqual(len(self.push.list_subscriptions()), 1)
+        self.assertTrue(self.push.is_muted("chat-a"))
+
+        with tempfile.TemporaryDirectory() as other_dir:
+            prev_home = os.environ.get("HERMES_HOME")
+            os.environ["HERMES_HOME"] = other_dir
+            try:
+                self.assertEqual(self.push.list_subscriptions(), [])
+                self.assertFalse(self.push.is_muted("chat-a"))
+                self.assertEqual(self.push.get_muted_sessions(), [])
+                self.push.set_muted("chat-b", True)
+                self.assertEqual(self.push.get_muted_sessions(), ["chat-b"])
+                self.assertFalse((Path(other_dir) / "data" / "hermes-mini" / "push" / "subscriptions.json").exists())
+            finally:
+                if prev_home is None:
+                    os.environ.pop("HERMES_HOME", None)
+                else:
+                    os.environ["HERMES_HOME"] = prev_home
+
+        # Switching back restores the original profile's cached/persisted state without cross-contamination.
+        self.assertEqual([s["endpoint"] for s in self.push.list_subscriptions()], [sub["endpoint"]])
+        self.assertTrue(self.push.is_muted("chat-a"))
+        self.assertFalse(self.push.is_muted("chat-b"))
+
+    def test_drain_reuses_one_httpx_client_and_closes_on_shutdown(self):
+        import queue as queue_mod
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        ua_key = ec.generate_private_key(ec.SECP256R1())
+        ua_pub = self.push.b64url_encode(
+            ua_key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        )
+        auth_b64 = self.push.b64url_encode(b"0123456789abcdef")
+
+        created_clients = []
+
+        class FakeClient:
+            def __init__(self, timeout=None):
+                self.timeout = timeout
+                self.posts = []
+                self.closed = False
+                created_clients.append(self)
+
+            def post(self, endpoint, content=None, headers=None):
+                self.posts.append((endpoint, content, headers))
+                return type("Resp", (), {"status_code": 201})()
+
+            def close(self):
+                self.closed = True
+
+        fake_httpx = type("FakeHttpx", (), {"Client": FakeClient})
+        self.push.ensure_public_key_b64url()
+        self.push.add_subscription({
+            "endpoint": "https://fcm.googleapis.com/fcm/send/sub-1",
+            "keys": {"p256dh": ua_pub, "auth": auth_b64},
+        })
+        self.push.add_subscription({
+            "endpoint": "https://fcm.googleapis.com/fcm/send/sub-2",
+            "keys": {"p256dh": ua_pub, "auth": auth_b64},
+        })
+
+        test_q = queue_mod.Queue()
+        test_q.put({"kind": "reply", "title": "Mini", "body": "one"})
+        test_q.put({"kind": "reply", "title": "Mini", "body": "two"})
+        test_q.put(None)
+
+        with (
+            mock.patch.object(self.push, "_queue", test_q),
+            mock.patch.dict("sys.modules", {"httpx": fake_httpx}),
+        ):
+            self.push._drain()
+
+        self.assertEqual(len(created_clients), 1)
+        client = created_clients[0]
+        self.assertEqual(client.timeout, 10.0)
+        self.assertEqual(len(client.posts), 4)  # 2 messages x 2 subscriptions
+        self.assertTrue(client.closed)
+
+
 if __name__ == "__main__":
     unittest.main()

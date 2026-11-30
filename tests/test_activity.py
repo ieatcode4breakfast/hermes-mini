@@ -984,6 +984,179 @@ delAct.abandonActive();
 pruneWaitAct.abandonActive();
 refAct.abandonActive();
 
+// 14. stop_reason serialization, rendering (user vs interrupted vs legacy), and C2 lifecycle
+const stopLog = makeNode('div', 'log');
+const stopCalls = [];
+let stopHidden = false;
+let narrateShouldFail = false;
+let stopNarrateResp = { title: 'Database inspection', step: 'Checking tables' };
+const stopAct = createActivity({
+  el: makeNode,
+  logEl: stopLog,
+  api: async (url, opts) => {
+    stopCalls.push({ url, method: (opts && opts.method) || 'GET', body: opts && opts.body ? JSON.parse(opts.body) : null });
+    if (url.endsWith('/narrate')) {
+      if (narrateShouldFail) throw new Error('aborted in background');
+      return stopNarrateResp;
+    }
+    if (url.endsWith('/activity/chat-stop')) {
+      return {
+        trees: [{
+          id: 'restored-running-1',
+          turn_id: 'turn-r1',
+          title: 'Provisional request',
+          steps: [],
+          status: 'running',
+          started_at: 2000,
+        }],
+      };
+    }
+    return { ok: true };
+  },
+  getStoredId: () => 'chat-stop',
+  formatTime: () => '7:15 PM',
+  isHidden: () => stopHidden,
+});
+
+// 14a. saveTree persists a newly created running tree without steps using provisional request title
+stopAct.setRequest('Inspect the database');
+stopAct.startTurn('t-save-0');
+const liveNoSteps = stopAct.ensureActiveTree({ label: 'Running query' });
+await new Promise((r) => setTimeout(r, 20));
+const initPut = stopCalls.find((c) => c.method === 'PUT' && c.url.endsWith('/' + liveNoSteps.id));
+assert.ok(initPut, 'newly created running tree without steps must be persisted immediately');
+assert.equal(initPut.body.status, 'running');
+assert.equal(initPut.body.title, 'Inspect the database');
+assert.equal(initPut.body.stop_reason, null);
+// AI title still supersedes provisional title once /narrate answers
+stopAct.onToolStart('sql_query', { q: 'SELECT 1' }, 'Running query');
+await new Promise((r) => setTimeout(r, 1700));
+assert.equal(liveNoSteps.title, 'Database inspection');
+assert.deepEqual(liveNoSteps.steps, ['Checking tables']);
+
+// 14b. markStopped with stopReason="interrupted" shows "Interrupted" + note even if showNote=false
+stopAct.markStopped({ showNote: false, stopReason: 'interrupted' });
+assert.equal(liveNoSteps.status, 'stopped');
+assert.equal(liveNoSteps.stopReason, 'interrupted');
+assert.equal(liveNoSteps.stopLabelEl.textContent, 'Interrupted');
+assert.equal(liveNoSteps.stoppedEl.hidden, false);
+assert.equal(liveNoSteps.stoppedNoteEl.hidden, false);
+assert.equal(liveNoSteps.stoppedNoteEl.textContent, 'Response interrupted (connection or process restarted) 7:15 PM');
+await new Promise((r) => setTimeout(r, 20));
+const interruptedPut = stopCalls.filter((c) => c.method === 'PUT' && c.url.endsWith('/' + liveNoSteps.id)).at(-1);
+assert.equal(interruptedPut.body.stop_reason, 'interrupted');
+
+// 14c. fromSavedRecord handles user, interrupted, error, and legacy null stop_reason
+const legacyEntry = { role: 'user', rowId: 1, ts: 100, text: 'hi' };
+const stopHistLog = makeNode('div', 'log');
+const stopHistAct = createActivity({
+  el: makeNode,
+  logEl: stopHistLog,
+  api: async () => ({
+    trees: [
+      { id: 'sr-user', status: 'stopped', stop_reason: 'user', title: 'User stop', steps: ['A'], started_at: 101, ended_at: 102, anchor_after_id: 1 },
+      { id: 'sr-int', status: 'stopped', stop_reason: 'interrupted', title: 'Int stop', steps: ['B'], started_at: 103, ended_at: 104, anchor_after_id: 1, anchor_before_id: 2, anchor_before_match: 'reply' },
+      { id: 'sr-legacy', status: 'stopped', title: 'Legacy stop', steps: ['C'], started_at: 105, ended_at: 106, anchor_after_id: 1 },
+    ],
+  }),
+  formatTime: () => '7:20 PM',
+});
+await stopHistAct.loadSessionTrees('chat-hist-sr');
+stopHistAct.renderHistoryTrees('chat-hist-sr', [legacyEntry, { role: 'assistant', rowId: 2, ts: 110, text: 'reply' }], () => {});
+const nodeUser = stopHistLog.children.find((n) => n.dataset?.treeId === 'sr-user');
+const nodeInt = stopHistLog.children.find((n) => n.dataset?.treeId === 'sr-int');
+const nodeLegacy = stopHistLog.children.find((n) => n.dataset?.treeId === 'sr-legacy');
+assert.ok(nodeUser && nodeInt && nodeLegacy);
+assert.ok(nodeUser.textContent.includes('Stopped'));
+assert.ok(nodeUser.textContent.includes('You stopped this response'));
+assert.ok(nodeInt.textContent.includes('Interrupted'));
+assert.ok(nodeInt.textContent.includes('Response interrupted (connection or process restarted)'));
+assert.ok(nodeLegacy.textContent.includes('Interrupted'));
+assert.ok(!nodeLegacy.textContent.includes('You stopped this response'));
+
+// 14d. restoreLiveTree rearms heartbeat timer + coherent dirty/needsHeartbeat, and visibility/narrate error recovery
+await stopAct.loadSessionTrees('chat-stop');
+const restoredLive = stopAct.restoreLiveTree({ sid: 'chat-stop' });
+assert.ok(restoredLive, 'running tree must restore');
+assert.equal(restoredLive.status, 'running');
+assert.equal(restoredLive.needsHeartbeat, true);
+assert.equal(restoredLive.dirty, true);
+assert.ok(restoredLive.timer !== 0, 'restoreLiveTree must arm scheduleCheck timer');
+stopAct.abandonActive({ removeDom: true });
+
+// 14e. restoreLiveTree replaces a history-rendered copy of the same tree instead of leaving two
+const dupLog = makeNode('div', 'log');
+const dupHistory = makeNode('div', 'activity-tree collapsed');
+dupHistory.dataset.treeId = 'dup-run-1';
+dupLog.append(dupHistory);
+const dupTree = { id: 'dup-run-1', status: 'running', title: 'Comprobando', steps: ['Paso 1'], started_at: 100, ended_at: 0 };
+const dupAct = createActivity({ el: makeNode, logEl: dupLog, api: async () => ({ trees: [dupTree] }) });
+await dupAct.loadSessionTrees('chat-dup');
+const dupRestored = dupAct.restoreLiveTree({ sid: 'chat-dup' });
+assert.ok(dupRestored, 'running tree restores over the history copy');
+const dupNodes = dupLog.children.filter((n) => n.dataset && n.dataset.treeId === 'dup-run-1');
+assert.equal(dupNodes.length, 1, 'exactly one node for the restored tree');
+assert.equal(dupNodes[0], dupRestored.el, 'the surviving node is the live tree');
+dupAct.abandonActive({ removeDom: true });
+
+// Failed /narrate while hidden marks tree.dirty = true; returning to foreground rearms scheduleCheck even when dirty=false
+stopHidden = false;
+narrateShouldFail = true;
+stopAct.setRequest('Background failure test');
+stopAct.startTurn('t-bg-1');
+const bgTree = stopAct.ensureActiveTree({ label: 'Checking network' });
+stopAct.onToolStart('web_fetch', { url: 'https://example.com' }, 'Reading a webpage');
+// Go hidden right as narrate is triggered
+stopHidden = true;
+bgTree.lastCompletedAt = 0;
+await new Promise((r) => setTimeout(r, 800));
+// Manually trigger requestTreeStep effect by simulating visibility + hidden failure:
+// Because stopHidden became true before timer fired, timer exited; now test onVisibilityChange rearming!
+stopHidden = false;
+bgTree.dirty = false;
+bgTree.timer = 0;
+bgTree.inflight = false;
+stopAct.onVisibilityChange();
+assert.ok(bgTree.timer !== 0, 'onVisibilityChange must rearm timer for active running tree without timer or inflight');
+// Now wait for timer or trigger narrate failure while hidden:
+stopHidden = false;
+stopAct.onToolStart('web_search', { q: 'retry' }, 'Searching');
+// Let the timer fire while visible, then flip stopHidden = true before the async /narrate rejects
+let rejectNarrate;
+const prevApi = stopAct;
+const hiddenNarrateAct = createActivity({
+  el: makeNode,
+  logEl: makeNode('div', 'log'),
+  api: async (url) => {
+    if (url.endsWith('/narrate')) {
+      return new Promise((_, reject) => { rejectNarrate = reject; });
+    }
+    return { ok: true };
+  },
+  getStoredId: () => 'chat-hn',
+  isHidden: () => stopHidden,
+});
+stopHidden = false;
+hiddenNarrateAct.setRequest('Abort while hidden');
+hiddenNarrateAct.startTurn('t-hn');
+const hnTree = hiddenNarrateAct.ensureActiveTree({ label: 'Working' });
+hiddenNarrateAct.onToolStart('web_search', { q: 'x' }, 'Searching');
+await new Promise((r) => setTimeout(r, 750));
+assert.equal(hnTree.inflight, true);
+assert.equal(hnTree.dirty, false);
+stopHidden = true;
+rejectNarrate(new Error('AbortError'));
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(hnTree.inflight, false);
+assert.equal(hnTree.dirty, true, 'aborted/failed /narrate while hidden must restore tree.dirty = true');
+assert.equal(hnTree.timer, 0);
+stopHidden = false;
+hiddenNarrateAct.onVisibilityChange();
+assert.ok(hnTree.timer !== 0, 'returning to foreground must schedule retry');
+hiddenNarrateAct.abandonActive();
+stopAct.abandonActive();
+stopHistAct.abandonActive();
+
 act.abandonActive();
 actImg.abandonActive();
 apiWithSaved.abandonActive();
@@ -1422,9 +1595,10 @@ class ActivityRouteTest(DisposableHome):
         got_live = self.client.get("/api/plugins/hermes-mini/activity/chat-live").json()["trees"]
         self.assertEqual(got_live[0]["status"], "running")
 
-        # Superseded running turn becomes stopped
+        # Superseded running turn becomes stopped with stop_reason="interrupted"
         got_abandoned = self.client.get("/api/plugins/hermes-mini/activity/chat-abandoned").json()["trees"]
         self.assertEqual(got_abandoned[0]["status"], "stopped")
+        self.assertEqual(got_abandoned[0]["stop_reason"], "interrupted")
 
     def test_clearing_app_home_removes_old_home_activity(self):
         self.client.post("/api/plugins/hermes-mini/app-chats", json={"id": "home-1", "home": True})
@@ -1512,6 +1686,7 @@ class ActivityRouteTest(DisposableHome):
 
         got_failed = self.client.get("/api/plugins/hermes-mini/activity/chat-failed").json()["trees"][0]
         self.assertEqual(got_failed["status"], "done")
+        self.assertEqual(got_failed["stop_reason"], "error")
         self.assertEqual(got_failed["ended_at"], 3010.0)
         self.assertIsNone(got_failed["anchor_before_id"])
         self.assertEqual(got_failed["anchor_before_match"], "")
@@ -1784,6 +1959,44 @@ class ActivityRouteTest(DisposableHome):
         })
         got = self.client.get("/api/plugins/hermes-mini/activity/chat-imgref").json()["trees"][0]
         self.assertEqual(got["step_images"], [["/tmp/x.png", "https://example.com/ok.png"]])
+
+    def test_reconcile_stop_reason_interrupted_respects_user_and_handles_legacy_records(self):
+        conn = sqlite3.connect(self.home / "state.db")
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE sessions (id TEXT, title TEXT, archived INTEGER)")
+        conn.execute(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT,"
+            " tool_calls TEXT, tool_name TEXT, tool_call_id TEXT, timestamp REAL, display_kind TEXT,"
+            " active INTEGER DEFAULT 1, compacted INTEGER DEFAULT 0, message_uid TEXT, display_order INTEGER)"
+        )
+        conn.execute("INSERT INTO sessions VALUES ('chat-sr', 'Stop reasons', 0)")
+        conn.execute("INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (1, 'chat-sr', 'user', 'First task', 100.0)")
+        conn.execute("INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (2, 'chat-sr', 'user', 'Second task', 200.0)")
+        conn.execute("INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (3, 'chat-sr', 'user', 'Third task', 300.0)")
+        conn.commit()
+
+        # Legacy record in activity.json without stop_reason loads cleanly and orphan running tree gets "interrupted",
+        # while a tree that already carries client stop_reason="user" keeps "user".
+        activity_path = self.home / "data" / "hermes-mini" / "activity.json"
+        activity_path.parent.mkdir(parents=True, exist_ok=True)
+        activity_path.write_text(json.dumps({
+            "version": 1,
+            "sessions": {
+                "chat-sr": [
+                    {"id": "legacy-stopped", "title": "Legacy", "steps": ["Old"], "status": "stopped", "started_at": 50.0, "ended_at": 60.0},
+                    {"id": "orphan-int", "title": "Orphan", "steps": ["Working"], "status": "running", "started_at": 105.0},
+                    {"id": "client-user", "title": "User", "steps": ["Working"], "status": "running", "stop_reason": "user", "started_at": 205.0},
+                ],
+            },
+        }), encoding="utf-8")
+
+        got = {t["id"]: t for t in self.client.get("/api/plugins/hermes-mini/activity/chat-sr").json()["trees"]}
+        self.assertEqual(got["legacy-stopped"]["status"], "stopped")
+        self.assertIsNone(got["legacy-stopped"]["stop_reason"])
+        self.assertEqual(got["orphan-int"]["status"], "stopped")
+        self.assertEqual(got["orphan-int"]["stop_reason"], "interrupted")
+        self.assertEqual(got["client-user"]["status"], "stopped")
+        self.assertEqual(got["client-user"]["stop_reason"], "user")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 //   config.set {key: "approvals.mode", value: "manual"|"smart"|"off"} -> {key, value}
 
 import { openPopover, closePopover, inlineNotice } from "./toast.js";
+import { createModalLifecycle } from "./modal.js";
 
 export const APPROVAL_MODES = [
   {
@@ -54,6 +55,7 @@ export function createApprovalPicker({ rpc, confirmDialog, showToast, chip }) {
   let saving = false;
   let sheet = null;
   let parts = null;
+  let modal = null;
 
   function paintChip() {
     if (!chip) return;
@@ -118,13 +120,24 @@ export function createApprovalPicker({ rpc, confirmDialog, showToast, chip }) {
     parts = { scrim, list, notice };
 
     scrim.addEventListener("click", close);
-    document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || !sheet.classList.contains("open")) return;
-      const confirmEl = document.getElementById("confirmDialog");
-      if (confirmEl && confirmEl.classList.contains("open")) return;
-      event.preventDefault();
-      event.stopPropagation();
-      close();
+    modal = createModalLifecycle({
+      sheet,
+      historyKey: "hermesMiniApprovals",
+      fallbackFocus: chip,
+      onOpen() {
+        openPopover(parts.scrim);
+        openPopover(sheet);
+        parts.scrim.classList.add("open");
+        sheet.classList.add("open");
+        chip?.setAttribute("aria-expanded", "true");
+      },
+      onClose() {
+        sheet.classList.remove("open");
+        parts.scrim.classList.remove("open");
+        closePopover(parts.scrim, 260);
+        closePopover(sheet, 260);
+        chip?.setAttribute("aria-expanded", "false");
+      },
     });
   }
 
@@ -194,21 +207,14 @@ export function createApprovalPicker({ rpc, confirmDialog, showToast, chip }) {
     if (!sheet) build();
     parts.notice.show();
     renderOptions();
-    openPopover(parts.scrim);
-    openPopover(sheet);
-    parts.scrim.classList.add("open");
-    sheet.classList.add("open");
-    chip?.setAttribute("aria-expanded", "true");
+    const opened = await modal.open();
+    if (!opened) return;
     void refresh();
   }
 
   function close() {
-    if (!sheet) return;
-    sheet.classList.remove("open");
-    parts.scrim.classList.remove("open");
-    closePopover(parts.scrim, 260);
-    closePopover(sheet, 260);
-    chip?.setAttribute("aria-expanded", "false");
+    if (!sheet || !modal) return;
+    void modal.close();
   }
 
   chip?.addEventListener("click", () => void open());

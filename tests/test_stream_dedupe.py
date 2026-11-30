@@ -89,6 +89,85 @@ process.stdout.write(JSON.stringify(out));
         self.assertIn("turn.seeded = true;", seed)
         self.assertIn("state.turn.seeded", self.case("message.complete"))
 
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_seed_inflight_adopts_turn_id_and_message_start_preserves_restored_tree(self):
+        seed_fn = _fn(self.app, "seedInflight")
+        chunk_fn = _fn(self.app, "streamChunk")
+        start_case = self.case("message.start")
+        script = seed_fn + "\n" + chunk_fn + "\n" + r"""
+const assert = require('node:assert/strict');
+const painted = [];
+const state = { historyRows: [], hiddenTurn: false, stream: null, streaming: false };
+const turnObj = { text: '', seeded: false };
+const ensureTurn = () => turnObj;
+const scheduleTurnPaint = (t) => painted.push(t.text);
+const messageText = (r) => r.text || '';
+
+// 1. seedInflight adopts inflight.turn_id and streamChunk syncs offset cleanly on first stamped delta
+seedInflight({ turn_id: 'turn-42', assistant: 'Part 1 ' });
+assert.equal(state.stream.turnId, 'turn-42');
+assert.equal(turnObj.text, 'Part 1 ');
+assert.equal(turnObj.seeded, true);
+assert.deepEqual(streamChunk(state.stream, { turn_id: 'turn-42', segment: 0, offset: 7, text: 'Part 2' }), { text: 'Part 2', seal: false });
+assert.deepEqual(streamChunk(state.stream, { turn_id: 'turn-42', segment: 0, offset: 7, text: 'Part 2' }), { text: '', seal: false });
+
+// 2. When seedInflight left turnId null (or restored tree is active), message.start adopts turn_id without abandoning tree
+let startTurnCalls = 0;
+let hasActive = true;
+const activity = {
+  startTurn: () => { startTurnCalls += 1; hasActive = false; },
+  hasActiveTree: () => hasActive,
+};
+state.streaming = true;
+state.stream = { turnId: null, segment: 0, applied: 0, seeded: true };
+const runStart = new Function('payload', 'state', 'activity', `
+  const modelUi = { setInfo() {} };
+  const showRemoteUserMessage = () => {};
+  const ensureTurn = () => ({});
+  const scheduleTurnPaint = () => {};
+  const updateComposer = () => {};
+  switch ("message.start") {
+    case "message.start": {
+""" + start_case + r"""
+  }
+`);
+runStart({ turn_id: 'turn-99' }, state, activity);
+assert.equal(state.stream.turnId, 'turn-99');
+assert.equal(startTurnCalls, 0);
+assert.equal(hasActive, true);
+"""
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fresh_message_start_still_creates_its_activity_tree(self):
+        start_case = self.case("message.start")
+        script = r"""
+const assert = require('node:assert/strict');
+const started = [];
+const activity = { startTurn: (id) => started.push(id), hasActiveTree: () => false };
+const state = {
+  streaming: true, stream: null, hiddenTurn: false, localStartAt: 0, sealedSegment: '',
+  stoppedByUser: false, expectSteerAck: false,
+  narration: { token: 0, events: [], thinking: '', dirty: false, calls: 0, inflight: false, timer: 0 },
+};
+const ensureTurn = () => ({ row: {} });
+const scheduleTurnPaint = () => {};
+const updateComposer = () => {};
+const showRemoteUserMessage = () => {};
+const runStart = new Function('payload', 'state', 'activity', 'ensureTurn', 'scheduleTurnPaint', 'updateComposer', 'showRemoteUserMessage', `
+  switch ("message.start") {
+    case "message.start": {
+""" + start_case + r"""
+  }
+`);
+runStart({ turn_id: 'turn-fresh', message: 'hi' }, state, activity, ensureTurn, scheduleTurnPaint, updateComposer, showRemoteUserMessage);
+assert.deepEqual(started, ['turn-fresh'], 'a fresh turn must still start its own activity tree');
+assert.equal(state.stream.turnId, 'turn-fresh');
+"""
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
 
 if __name__ == "__main__":
     unittest.main()

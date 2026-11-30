@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <!-- The product name is fixed. The agent name is the user's own, filled in from /status after first paint. -->
   <title>Hermes Mini</title>
   <meta name="application-name" content="Hermes Mini">
@@ -56,9 +56,11 @@
         <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
       </button>
       <!-- Tapping the agent's picture or name opens the Inbox; the unread count sits on the picture. -->
-      <div class="identity" id="inboxBtn" role="button" tabindex="0" aria-label="Inbox" aria-haspopup="dialog" aria-controls="inboxDialog" aria-expanded="false">
-        <img class="avatar loading" id="agentAvatar" alt="" width="64" height="64">
-        <span id="inboxCount" class="fab-count avatar-count" hidden></span>
+      <div class="identity">
+        <button id="inboxBtn" class="identity-btn" type="button" aria-label="Inbox" aria-haspopup="dialog" aria-controls="inboxDialog" aria-expanded="false">
+          <img class="avatar loading" id="agentAvatar" alt="" width="64" height="64">
+          <span id="inboxCount" class="fab-count avatar-count" hidden></span>
+        </button>
         <h1 class="name" id="agentName">&nbsp;</h1>
         <p id="caption" class="caption" hidden></p>
         <span id="status" class="status" aria-live="polite">Connecting…</span>
@@ -120,7 +122,7 @@
               </button>
             </div>
           </div>
-          <textarea id="input" rows="1" placeholder="Message" enterkeyhint="enter"></textarea>
+          <textarea id="input" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
           <div id="dictateHud" class="dictate-hud" hidden>
             <div id="dictateViz" class="dictate-viz" aria-hidden="true">
               <span class="vbar"></span>
@@ -407,7 +409,7 @@
     // navigation bar, which hid the composer behind the back/home buttons until something resized.
     (function () {
       var root = document.documentElement;
-      function setH() { root.style.setProperty("--app-h", window.innerHeight + "px"); }
+      function setH() { var h = window.visualViewport ? window.visualViewport.height : window.innerHeight; root.style.setProperty("--app-h", h + "px"); }
       setH();
       window.addEventListener("resize", setH);
       window.addEventListener("orientationchange", setH);

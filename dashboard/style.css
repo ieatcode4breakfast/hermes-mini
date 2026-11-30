@@ -263,7 +263,7 @@ input, textarea, select { font-family: inherit; }
       0 0 0 7px color-mix(in srgb, var(--accent) 24%, transparent);
   }
 }
-:where(:root[data-input="mouse"]) .identity[role="button"]:hover:not(:active):not(.centred):not(.flying):not(.lowering) .avatar {
+:where(:root[data-input="mouse"]) .identity:not(.centred):not(.flying):not(.lowering) .identity-btn:hover:not(:active) .avatar {
   transform: scale(1.04);
   box-shadow:
     0 8px 24px color-mix(in srgb, var(--accent) 26%, rgba(0, 0, 0, 0.22)),
@@ -282,7 +282,8 @@ input, textarea, select { font-family: inherit; }
   box-shadow: var(--elev-shadow);
   transition: background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
 }
-:where(:root[data-input="mouse"]) .identity[role="button"]:hover:not(.centred):not(.flying):not(.lowering) .name {
+:where(:root[data-input="mouse"]) .identity:not(.centred):not(.flying):not(.lowering) .identity-btn:hover ~ .name,
+:where(:root[data-input="mouse"]) .identity:not(.centred):not(.flying):not(.lowering) .name:hover {
   border-color: color-mix(in srgb, var(--accent) 34%, transparent);
 }
 .status { display: block; font-size: 13px; color: var(--muted); min-height: 1em; margin-top: 4px; text-align: center; }
@@ -2099,15 +2100,17 @@ body.docked.computer-docked.computer-three-pane #scrim { display: none; }
    other buttons' counts, and the whole identity reads as tappable. Hidden while the identity sits centred over an
    empty chat, where the photo is scaled and the count is repositioned, and only the flying/lowering moves are
    untappable. */
-.identity[role="button"] { position: relative; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-.identity[role="button"]:focus { outline: none; }
-.identity[role="button"]:focus-visible .avatar { outline: 2px solid var(--accent); outline-offset: 3px; }
-.identity[role="button"]:active .avatar { transform: scale(0.92); }
-.identity.centred[role="button"]:active .avatar { transform: scale(1.38); }
+.identity-btn { position: relative; display: block; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.identity-btn:focus { outline: none; }
+.identity-btn:focus-visible .avatar { outline: 2px solid var(--accent); outline-offset: 3px; }
+.identity-btn:active .avatar { transform: scale(0.92); }
+.identity.centred .identity-btn:active .avatar { transform: scale(1.38); }
+.identity .name { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .avatar-count { top: -2px; right: auto; left: calc(50% + 17px); }
 /* Centred over an empty chat the photo is scaled 1.5x (64px to 96px around its centre): the count follows it there.
    It still opens the Inbox; only the moves themselves (flying, lowering) are untappable. */
-.identity.centred[role="button"]:not(.flying):not(.lowering) { pointer-events: auto; }
+.identity.centred:not(.flying):not(.lowering) .identity-btn,
+.identity.centred:not(.flying):not(.lowering) .name { pointer-events: auto; }
 .identity.centred .avatar-count { top: -18px; left: calc(50% + 26px); }
 .identity.flying .avatar-count, .identity.lowering .avatar-count { display: none; }
 /* While the Inbox is open, only the photo and name stay above the dimmed page; the other round buttons step back. */
@@ -2533,6 +2536,7 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
   padding: 10px 12px calc(env(safe-area-inset-bottom) + 12px);
   transform: translateY(100%); visibility: hidden; transition: transform 220ms var(--ease-exit), visibility 0s linear 220ms;
 }
+.model-sheet:focus { outline: none; }
 .model-sheet::before {
   content: ""; display: block; width: 38px; height: 4px; border-radius: 999px;
   background: color-mix(in srgb, var(--fg) 18%, transparent);

@@ -457,6 +457,14 @@ function clearLog({ keepDictation = false } = {}) {
   endEdit(); // a view reset ends an edit; the composer gets its draft back
   cancelJumpScroll(); // a jump never follows the view to another chat or a rebuilt history
   hideJumpButton(true);
+  if (state.turn) {
+    if (state.turn.timer) clearTimeout(state.turn.timer);
+    if (state.turn.raf) cancelAnimationFrame(state.turn.raf);
+    state.turn.timer = 0;
+    state.turn.raf = 0;
+    state.turn = null;
+  }
+  connCards.clear();
   if (typeof activity !== "undefined") activity.clearLogState();
   els.log.replaceChildren(emptyState);
 }
@@ -1204,9 +1212,22 @@ function persistView() {
 // A New chat is a local draft: no server session and no registry tag until the first message. It is shown at once,
 // keeps the greeting and the composer, and is remembered as NEW_VIEW so a reload starts another draft.
 let draftEpoch = 0;
+let unsentCreatedSid = null; // stored_session_id created by openFreshChat() before a message is actually sent
+
+function cleanupAbandonedUnsentChat(leavingId) {
+  if (!unsentCreatedSid || unsentCreatedSid !== leavingId) return;
+  const orphanId = unsentCreatedSid;
+  unsentCreatedSid = null;
+  void rpc("session.archive", { session_id: orphanId, archived: true }).catch(() => {});
+  if (orphanId === state.homeId) {
+    state.homeId = null;
+    void api("/api/plugins/hermes-mini/app-chats/home", { method: "DELETE" }).catch(() => {});
+  }
+}
 
 function openDraft(opts = {}) {
   draftEpoch += 1;
+  cleanupAbandonedUnsentChat(state.viewedId);
   // The chat being left was on screen until now, so everything in it so far was seen.
   if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
   state.viewedId = null;
@@ -1219,7 +1240,6 @@ function openDraft(opts = {}) {
   older.busy = false;
   state.viewedTitle = "";
   state.streaming = false;
-  state.turn = null;
   for (const id of [...state.cards.keys()]) removeCard(id);
   clearLog({ keepDictation: Boolean(opts.keepPick) });
   setEmptyState(true, { lower: Boolean(opts.lower) });
@@ -1258,6 +1278,7 @@ async function openFreshChat() {
   state.liveSid = created.session_id;
   state.viewedTitle = "";
   state.ready = true;
+  unsentCreatedSid = created.stored_session_id;
   await registerNewChat(created.stored_session_id);
   if (epoch !== draftEpoch || state.liveSid !== created.session_id) return false;
   persistView();
@@ -1308,13 +1329,15 @@ async function attachThread() {
 // running turn's dots would never stop. Resuming the stored chat gives it a fresh live session. A failure here goes
 // through the ordinary reconnect path.
 let reattachRun = null;
-function reattachChat() {
+function reattachChat({ preserveLive = false } = {}) {
   if (reattachRun) return reattachRun;
   reattachRun = (async () => {
-    state.liveSid = null;
-    state.ready = false;
-    if (state.streaming) finishTurn();
-    updateComposer();
+    if (!preserveLive) {
+      state.liveSid = null;
+      state.ready = false;
+      if (state.streaming) finishTurn();
+      updateComposer();
+    }
     try {
       await attachThread();
     } catch (error) {
@@ -1442,8 +1465,8 @@ function seedInflight(inflight) {
     if (!text.startsWith(covered)) return;
     text = text.slice(covered.length);
   }
-  // Chunks after this pick up their place from the first one that arrives (streamChunk adopts its turn).
-  state.stream = { turnId: null, segment: 0, applied: 0 };
+  // Chunks after this pick up their place from the first one that arrives (streamChunk adopts its offset).
+  state.stream = { turnId: inflight.turn_id || null, segment: 0, applied: 0, seeded: true };
   if (!text.trim()) return;
   const turn = ensureTurn();
   turn.text = text.replace(/^\s+/, "");
@@ -1458,12 +1481,13 @@ function seedInflight(inflight) {
 function streamChunk(stream, payload) {
   const text = payload.text;
   if (!stream || typeof payload.offset !== "number" || typeof payload.segment !== "number") return { text, seal: false };
-  if (payload.turn_id && stream.turnId !== payload.turn_id) {
+  if (payload.turn_id && (stream.turnId !== payload.turn_id || stream.seeded)) {
     // The first stamped chunk after a reattach (or of a turn whose message.start never came): everything before its
     // offset is already on screen.
     stream.turnId = payload.turn_id;
     stream.segment = payload.segment;
     stream.applied = payload.offset;
+    if (stream.seeded) delete stream.seeded;
   }
   if (payload.segment < stream.segment) return { text: "", seal: false };
   let seal = false;
@@ -1551,6 +1575,7 @@ async function switchSession(id, item = null) {
   const leaving = state.viewedId;
   const leavingUnsent = state.viewedUnsent;
   const leavingReadOnly = state.readOnly;
+  cleanupAbandonedUnsentChat(leaving);
   const targetReadOnly = Boolean((item && item.readOnly) || drawerApi.isForeign?.(id));
   state.viewedUnsent = false;
   state.viewedId = id;
@@ -1562,7 +1587,6 @@ async function switchSession(id, item = null) {
   state.viewedTitle = "";
   state.ready = false;
   state.streaming = false;
-  state.turn = null;
   for (const cardId of [...state.cards.keys()]) removeCard(cardId);
   setEmptyState(false);
   clearLog();
@@ -1721,7 +1745,6 @@ async function resetMainChat(item) {
     state.storedId = null;
     state.liveSid = null;
     state.streaming = false;
-    state.turn = null;
     if (wasViewing) {
       endEdit(); // an edit in the old main chat belongs to its composer state
       clearComposer(); // the old main chat's draft, attachments and pastes go with it
@@ -1854,7 +1877,6 @@ async function loadHistory(messageCount = null) {
   } else {
     await activityLoad;
   }
-  state.turn = null;
   clearLog({ keepDictation: true });
   const rows = data.messages || [];
   state.historyRows = rows;
@@ -3467,7 +3489,91 @@ function refreshBookmarkMarks() {
 // /api/fs/read-data-url (the desktop app's path renderer) and shown under the text. Tap = full screen.
 const MEDIA_PATH_RE = /(?:^|[\s`'"(\[]|MEDIA:)((?:\/|~\/)[^\s`'"<>()\[\]]+?\.(?:png|jpe?g|gif|webp))(?=$|[\s`'")\].,;:!?])/gi;
 const MAX_INLINE_MEDIA = 50; // a Markdown reply can put at most this many local pictures inline, same as the grid
-const mediaCache = new Map(); // path -> Promise<dataUrl|null>
+const MEDIA_CACHE_MAX_ENTRIES = 60;
+const MEDIA_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+
+// Bounded LRU cache for fetched image promises/URLs so long sessions and chat switches cannot retain
+// base64 data URLs without limit; evicts least-recently-used entries and revokes any blob: URLs.
+function createMediaCache({ maxEntries = MEDIA_CACHE_MAX_ENTRIES, maxBytes = MEDIA_CACHE_MAX_BYTES } = {}) {
+  const map = new Map(); // path -> { value, bytes, url }
+  let totalBytes = 0;
+
+  const revokeIfBlob = (url) => {
+    if (typeof url === "string" && url.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  const dropEntry = (key, entry) => {
+    map.delete(key);
+    totalBytes = Math.max(0, totalBytes - entry.bytes);
+    revokeIfBlob(entry.url);
+  };
+
+  const evict = (keepKey) => {
+    for (const [key, entry] of map) {
+      if (map.size <= maxEntries && totalBytes <= maxBytes) break;
+      if (key === keepKey && map.size <= 1) break;
+      if (key === keepKey) continue;
+      dropEntry(key, entry);
+    }
+  };
+
+  const cache = {
+    get size() { return map.size; },
+    get bytes() { return totalBytes; },
+    has(key) { return map.has(key); },
+    get(key) {
+      const entry = map.get(key);
+      if (!entry) return undefined;
+      map.delete(key);
+      map.set(key, entry);
+      return entry.value;
+    },
+    set(key, value) {
+      const isStr = typeof value === "string";
+      const prev = map.get(key);
+      if (prev) {
+        map.delete(key);
+        totalBytes = Math.max(0, totalBytes - prev.bytes);
+        if (!isStr || prev.url !== value) revokeIfBlob(prev.url);
+      }
+      const entry = { value, bytes: isStr ? value.length : 0, url: isStr ? value : null };
+      totalBytes += entry.bytes;
+      map.set(key, entry);
+      evict(key);
+      if (!isStr && value && typeof value.then === "function") {
+        Promise.resolve(value).then((url) => {
+          if (typeof url !== "string" || !url) return;
+          if (map.get(key) !== entry) {
+            // Evicted or overwritten while in flight: release any blob: URL before dropping it.
+            revokeIfBlob(url);
+            return;
+          }
+          entry.url = url;
+          entry.bytes = url.length;
+          totalBytes += entry.bytes;
+          evict(key);
+        }, () => {});
+      }
+      return cache;
+    },
+    delete(key) {
+      const entry = map.get(key);
+      if (!entry) return false;
+      dropEntry(key, entry);
+      return true;
+    },
+    clear() {
+      for (const entry of map.values()) revokeIfBlob(entry.url);
+      map.clear();
+      totalBytes = 0;
+    },
+  };
+  return cache;
+}
+
+const mediaCache = createMediaCache(); // path -> Promise<dataUrl|null>
 
 function mediaPaths(text) {
   const found = [];
@@ -3534,6 +3640,7 @@ const AUDIO_TYPES = {
 const PLAY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>';
 const PAUSE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4.2" height="14" rx="1.2"/><rect x="13.8" y="5" width="4.2" height="14" rx="1.2"/></svg>';
 const audioMetaCache = new Map();
+const probeAudio = typeof Audio === "function" ? (() => { try { return new Audio(); } catch { return null; } })() : null;
 let playingAudio = null; // the one card's <audio> that is playing: starting another pauses it
 
 // One downloaded copy per audio file for the life of the page: every card that names the same path (twice in one
@@ -3679,7 +3786,7 @@ function audioCard(path, name) {
       fallBack();
       return;
     }
-    if (typeof Audio !== "function" || !new Audio().canPlayType(AUDIO_TYPES[path.split(".").pop().toLowerCase()] || "")) {
+    if (!probeAudio || !probeAudio.canPlayType(AUDIO_TYPES[path.split(".").pop().toLowerCase()] || "")) {
       fallBack(); // this browser cannot decode the format (for example Opus on an older iPhone)
       return;
     }
@@ -4317,8 +4424,22 @@ function ensureTurn() {
     row.hermesMiniMsg = messageRecord("assistant", "", {}, false); // the time is now; the text is filled in when it finishes
     setEmptyState(false);
     els.log.append(row);
-    state.turn = { row, bubble, content, status, text: "", raf: 0, timer: 0, lastPaint: 0, narrationVisible: false, narration };
+    state.turn = {
+      row,
+      bubble,
+      content,
+      status,
+      text: "",
+      raf: 0,
+      timer: 0,
+      lastPaint: 0,
+      lastPaintMs: 0,
+      wordFadeDisabled: false,
+      narrationVisible: false,
+      narration,
+    };
     paintTurn(state.turn);
+    accelerateBusyPoll();
   }
   return state.turn;
 }
@@ -4382,43 +4503,61 @@ function applyLiveWordFade(turn) {
   walk(turn.content);
 }
 
+const LIVE_FADE_MAX_CHARS = 2500;
+const LIVE_FADE_BUDGET_MS = 16;
+
 function paintTurn(turn) {
-  const near = nearBottom();
-  turn.content.textContent = "";
-  if (turn.text) {
-    turn.content.insertAdjacentHTML("beforeend", renderMarkdown(displayText(turn.text, { streaming: state.streaming })));
-    enhance(turn.content);
-    if (state.streaming) applyLiveWordFade(turn);
-  }
-  const treeHidesWait = Boolean(
-    state.streaming
-    && typeof activity !== "undefined"
-    && activity.hasActiveTree()
-    && !turn.text
-    && !(turn.narrationVisible && turn.narration.textContent)
-  );
-  const hasText = Boolean(turn.text && turn.text.trim());
-  const hideDotsForText = hasText && !(turn.narrationVisible && turn.narration.textContent);
-  turn.status.hidden = !state.streaming || treeHidesWait || hideDotsForText;
-  turn.row.hidden = treeHidesWait;
-  if (!turn.narrationVisible) {
-    if (state.streaming && !treeHidesWait && !hasText) {
-      if (turn.narration.textContent !== "Thinking…" || turn.narration.hidden) {
-        turn.narration.textContent = "Thinking…";
-        turn.narration.classList.remove("reveal-word");
-        void turn.narration.offsetWidth;
-        turn.narration.classList.add("reveal-word");
-      }
-      turn.narration.hidden = false;
-    } else {
-      turn.narration.textContent = "";
-      turn.narration.hidden = true;
+  // Measure each streaming paint: full Markdown re-parse + subtree word-wrapping stays responsive on long
+  // replies and slower devices by dropping per-word fade once a turn passes 2500 chars or a 16 ms frame budget.
+  const paintStart = performance.now();
+  try {
+    const near = nearBottom();
+    turn.content.textContent = "";
+    if (turn.text) {
+      turn.content.insertAdjacentHTML(
+        "beforeend",
+        renderMarkdown(displayText(turn.text, { streaming: state.streaming }), { streaming: state.streaming }),
+      );
+      enhance(turn.content);
+      const canWordFade = state.streaming
+        && !turn.wordFadeDisabled
+        && !(turn.lastPaintMs > LIVE_FADE_BUDGET_MS)
+        && turn.text.length <= LIVE_FADE_MAX_CHARS;
+      if (canWordFade) applyLiveWordFade(turn);
     }
-  } else {
-    turn.narration.hidden = !turn.narration.textContent;
+    const treeHidesWait = Boolean(
+      state.streaming
+      && typeof activity !== "undefined"
+      && activity.hasActiveTree()
+      && !turn.text
+      && !(turn.narrationVisible && turn.narration.textContent)
+    );
+    const hasText = Boolean(turn.text && turn.text.trim());
+    const hideDotsForText = hasText && !(turn.narrationVisible && turn.narration.textContent);
+    turn.status.hidden = !state.streaming || treeHidesWait || hideDotsForText;
+    turn.row.hidden = treeHidesWait;
+    if (!turn.narrationVisible) {
+      if (state.streaming && !treeHidesWait && !hasText) {
+        if (turn.narration.textContent !== "Thinking…" || turn.narration.hidden) {
+          turn.narration.textContent = "Thinking…";
+          turn.narration.classList.remove("reveal-word");
+          void turn.narration.offsetWidth;
+          turn.narration.classList.add("reveal-word");
+        }
+        turn.narration.hidden = false;
+      } else {
+        turn.narration.textContent = "";
+        turn.narration.hidden = true;
+      }
+    } else {
+      turn.narration.hidden = !turn.narration.textContent;
+    }
+    if (!turn.text && !state.streaming) turn.row.remove();
+    if (near) scrollToBottom(true);
+  } finally {
+    turn.lastPaintMs = performance.now() - paintStart;
+    if (turn.lastPaintMs > LIVE_FADE_BUDGET_MS) turn.wordFadeDisabled = true;
   }
-  if (!turn.text && !state.streaming) turn.row.remove();
-  if (near) scrollToBottom(true);
 }
 
 // Streaming deltas arrive many times a second, and each paint re-renders the whole reply. Paints are spaced at
@@ -4916,6 +5055,13 @@ function onEvent(event) {
     case "message.start": {
       // The same turn's start sent again (a re-sent frame): the turn on screen is that turn, keep it.
       if (payload.turn_id && state.streaming && state.stream && state.stream.turnId === payload.turn_id) break;
+      // A restored running turn (seeded without turn_id, or holding a restored activity tree): adopt turn_id
+      // instead of calling activity.startTurn() and abandoning the restored tree.
+      if (payload.turn_id && state.streaming && ((state.stream && !state.stream.turnId) || activity.hasActiveTree())) {
+        if (state.stream) state.stream.turnId = payload.turn_id;
+        else state.stream = { turnId: payload.turn_id, segment: 0, applied: 0 };
+        break;
+      }
       state.stream = { turnId: payload.turn_id || null, segment: 0, applied: 0 };
       // A turn this device did not submit: the message came from another device (phone, computer, terminal). Hermes
       // sends no event with its text, so fetch it from the saved chat and show it.
@@ -5016,8 +5162,10 @@ function onEvent(event) {
           activity.finalizeActiveForBubble({ rowEl: state.turn.row });
         }
       } else if (activity.hasActiveTree()) {
-        if (state.stoppedByUser || payload.status === "aborted" || payload.status === "cancelled") {
-          activity.markStopped({ afterEl: lastLogBubbleRow(), showNote: !text || Boolean(repeat) });
+        if (state.stoppedByUser) {
+          activity.markStopped({ afterEl: lastLogBubbleRow(), showNote: !text || Boolean(repeat), stopReason: "user" });
+        } else if (payload.status === "aborted" || payload.status === "cancelled") {
+          activity.markStopped({ afterEl: lastLogBubbleRow(), showNote: true, stopReason: "interrupted" });
         } else {
           activity.finalizeActiveForBubble({ rowEl: null, expectReply: false });
         }
@@ -5082,7 +5230,7 @@ function onEvent(event) {
     }
     case "error": {
       if (activity.hasActiveTree()) {
-        if (state.stoppedByUser) activity.markStopped({ afterEl: lastLogBubbleRow(), showNote: true });
+        if (state.stoppedByUser) activity.markStopped({ afterEl: lastLogBubbleRow(), showNote: true, stopReason: "user" });
         else activity.finalizeActiveForBubble({ rowEl: null, expectReply: false });
       }
       sysLine(failureText(payload.message || "Something went wrong."));
@@ -5187,7 +5335,13 @@ function onEvent(event) {
       break;
     }
     case "session.replay_gap": {
-      if (state.ready) void loadHistory().catch(() => undefined);
+      if (state.readOnly) {
+        if (state.ready) void loadHistory().catch(() => undefined);
+      } else if ((state.streaming || state.ready) && !state.viewedUnsent) {
+        void reattachChat({ preserveLive: true });
+      } else if (state.ready) {
+        void loadHistory().catch(() => undefined);
+      }
       break;
     }
     default:
@@ -6405,11 +6559,7 @@ async function send() {
     sysLine("Not connected yet. Try again in a moment.");
     return;
   }
-  if (!state.liveSid) {
-    if (!state.viewedUnsent) {
-      sysLine("Not connected yet. Try again in a moment.");
-      return;
-    }
+  if (state.viewedUnsent && !state.liveSid) {
     // A New chat is a draft: the first message is what creates the real chat.
     state.sending = true;
     try {
@@ -6424,6 +6574,9 @@ async function send() {
       showPersistentToast("Couldn’t start the chat.", { detail: errorText(error) });
       return;
     }
+  } else if (!state.liveSid) {
+    sysLine("Not connected yet. Try again in a moment.");
+    return;
   }
 
   // No turn is running but a card is still open (edge case): closing it first releases the tool, then the text goes
@@ -6445,6 +6598,11 @@ async function send() {
       outgoing = message;
       skillInfo = describeSkillInvocation(message) || { names: skill.names, text: skill.text };
     } catch (error) {
+      if (state.viewedUnsent && state.liveSid) {
+        state.viewedUnsent = false;
+        persistView();
+        refreshDockedDrawer();
+      }
       state.sending = false;
       updateComposer();
       sysLine(`Could not load the skill: ${errorText(error)}`);
@@ -6489,6 +6647,7 @@ async function send() {
     state.localStartAt = Date.now(); // the message.start that follows is ours, not another device's
     await rpc("prompt.submit", { session_id: state.liveSid, text: full });
     const chatId = state.viewedId;
+    if (unsentCreatedSid === chatId) unsentCreatedSid = null;
     if (state.viewedUnsent) {
       // The first message saves the chat on the server, so from now on its real id is remembered for a reload.
       state.viewedUnsent = false;
@@ -6510,11 +6669,19 @@ async function send() {
     finishTurn();
     // The text is back in the box, so the bubble would only look sent when it was not (and vanish on a reload).
     userRow?.remove();
-    // A first send that failed leaves a chat that never became real: back to the empty state.
-    if (state.viewedUnsent) setEmptyState(true);
+    if (state.viewedUnsent) {
+      setEmptyState(true);
+      if (!lost && state.liveSid) {
+        // The session was already created and registered: promote viewedUnsent=false so retry reuses liveSid.
+        state.viewedUnsent = false;
+        persistView();
+        refreshDockedDrawer();
+      }
+    }
     if (lost) void reattachChat();
   } finally {
     state.sending = false;
+    updateComposer();
   }
 }
 
@@ -6627,6 +6794,7 @@ function newChat() {
 const DICTATE_MAX_MS = 60_000;
 let dictationRecorder = null;
 let dictationStream = null;
+let dictationStarting = false;
 let dictationChunks = [];
 let dictationCaretStart = 0;
 let dictationCaretEnd = 0;
@@ -6870,7 +7038,7 @@ async function startDictation() {
     showPersistentToast("This browser doesn’t support dictation.");
     return;
   }
-  if (state.dictating || state.transcribing || state.resettingMain || state.composerLocked || state.readOnly) return;
+  if (dictationStarting || state.dictating || state.transcribing || state.resettingMain || state.composerLocked || state.readOnly) return;
   if (cardDictation) return; // a question card's mic is recording or transcribing
   const sid = state.liveSid;
   const reportError = (message) => {
@@ -6879,12 +7047,27 @@ async function startDictation() {
   captureDictationCaret();
   dictationDiscarded = false;
   dictationSendAfter = false;
+  dictationStarting = true;
 
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch {
-    reportError("Couldn’t access the microphone. Check this site’s microphone permission and try again.");
+    dictationStarting = false;
+    if (!dictationDiscarded) reportError("Couldn’t access the microphone. Check this site’s microphone permission and try again.");
+    return;
+  }
+
+  const stillValid = dictationStarting
+    && !dictationDiscarded
+    && sid === state.liveSid
+    && !state.resettingMain
+    && !state.composerLocked
+    && !state.readOnly
+    && (!els.micBtn || els.micBtn.isConnected);
+  dictationStarting = false;
+  if (!stillValid) {
+    stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
     return;
   }
 
@@ -7012,8 +7195,9 @@ function stopDictation(andSend = false) {
 }
 
 function cancelDictation(silent = false) {
-  if (!state.dictating && !dictationRecorder) return;
+  if (!dictationStarting && !state.dictating && !dictationRecorder) return;
   dictationDiscarded = true;
+  dictationStarting = false;
   dictationSendAfter = false;
   if (dictationTimerId) {
     clearInterval(dictationTimerId);
@@ -7130,6 +7314,10 @@ function syncCardMic(ui, mode) {
 }
 
 async function startCardDictation(ui) {
+  if (dictationStarting) {
+    showPersistentToast("Finish the other dictation first.");
+    return;
+  }
   if (cardDictation || state.dictating || state.transcribing) {
     showPersistentToast("Finish the other dictation first.");
     return;
@@ -7148,8 +7336,13 @@ async function startCardDictation(ui) {
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch {
-    cardDictation = null;
+    if (cardDictation === session) cardDictation = null;
     showPersistentToast("Couldn’t access the microphone. Check this site’s microphone permission and try again.");
+    return;
+  }
+  if (cardDictation !== session || session.discarded || !input.isConnected) {
+    if (cardDictation === session) cardDictation = null;
+    stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
     return;
   }
   session.stream = stream;
@@ -7239,9 +7432,13 @@ function stopCardMedia(session) {
 
 function stopCardDictation({ discard = false, send = false } = {}) {
   const session = cardDictation;
-  if (!session || !session.recorder || session.transcribing) return;
+  if (!session || session.transcribing) return;
   session.discarded = discard;
   session.sendAfter = send && !discard;
+  if (!session.recorder) {
+    if (discard) releaseCardDictation(session);
+    return;
+  }
   try {
     if (session.recorder.state !== "inactive") session.recorder.stop();
     else releaseCardDictation(session);
@@ -7857,12 +8054,8 @@ const toggleInbox = () => {
   void todo.close().then(() => schedules.close()).then(() => bookmarks.close()).then(() => search.close())
     .then(() => inbox.open());
 };
-els.inboxBtn.addEventListener("click", toggleInbox);
-els.inboxBtn.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" && event.key !== " ") return;
-  event.preventDefault();
-  toggleInbox();
-});
+els.inboxBtn.addEventListener("click", toggleInbox); // a native button already fires click for Enter and Space
+document.querySelector(".identity .name")?.addEventListener("click", toggleInbox);
 // The Scheduled row in the chats panel opens Scheduled, and a second tap closes it. On a phone the panel is an
 // overlay, so it steps aside first; a docked panel stays.
 document.getElementById("schedBtn").addEventListener("click", () => {
@@ -7924,29 +8117,81 @@ function refreshDrawerActivity() {
   if (drawerApi.isOpen()) void drawerApi.refresh();
 }
 
-// Working chats pulse in the list. While the list is on screen and the page visible, ask the
-// gateway every 3 s which live sessions are mid-turn (session.active_list: working, starting, or waiting on an
-// approval) and hand their stored ids to the drawer. The chat on screen also counts while it streams.
-const BUSY_POLL_MS = 3000;
+// Working chats pulse in the list. While the list is on screen and the page visible, ask the gateway which live
+// sessions are mid-turn (session.active_list: working, starting, or waiting on an approval) using an adaptive
+// cadence: 3 s while streaming or shortly after busy activity, 15 s when idle (docked desktop keeps the drawer
+// open permanently), and paused while the tab is hidden.
+const BUSY_POLL_ACTIVE_MS = 3000;
+const BUSY_POLL_IDLE_MS = 15000;
+const BUSY_RECENT_MS = 15000;
 let busyPollBusy = false;
+let busyPollTimer = 0;
+let busyPollScheduledMs = 0;
+let lastBusyActivityAt = 0;
+
+function busyPollDelay(now = Date.now()) {
+  if (state.streaming) return BUSY_POLL_ACTIVE_MS;
+  if (lastBusyActivityAt && now - lastBusyActivityAt < BUSY_RECENT_MS) return BUSY_POLL_ACTIVE_MS;
+  return BUSY_POLL_IDLE_MS;
+}
+
+function stopBusyPoll() {
+  if (!busyPollTimer) return;
+  clearTimeout(busyPollTimer);
+  busyPollTimer = 0;
+  busyPollScheduledMs = 0;
+}
+
+function scheduleBusyPoll(delay = busyPollDelay()) {
+  stopBusyPoll();
+  if (document.hidden) return;
+  busyPollScheduledMs = delay;
+  busyPollTimer = setTimeout(() => {
+    busyPollTimer = 0;
+    busyPollScheduledMs = 0;
+    void pollBusyChats();
+  }, delay);
+}
+
+function accelerateBusyPoll() {
+  if (document.hidden) return;
+  if (busyPollTimer && busyPollScheduledMs > BUSY_POLL_ACTIVE_MS) {
+    scheduleBusyPoll(BUSY_POLL_ACTIVE_MS);
+  }
+}
+
 async function pollBusyChats() {
-  if (busyPollBusy || document.hidden || !drawerApi.isOpen()) return;
+  if (document.hidden) {
+    stopBusyPoll();
+    return;
+  }
+  if (!drawerApi.isOpen()) {
+    scheduleBusyPoll();
+    return;
+  }
+  if (busyPollBusy) return;
   busyPollBusy = true;
   try {
     const ids = new Set();
     if (state.streaming && state.viewedId) ids.add(state.viewedId);
     const result = await rpc("session.active_list", {});
+    let remoteBusy = false;
     for (const item of (result && result.sessions) || []) {
-      if (item.status && item.status !== "idle" && item.session_key) ids.add(item.session_key);
+      if (item.status && item.status !== "idle" && item.session_key) {
+        ids.add(item.session_key);
+        remoteBusy = true;
+      }
     }
+    if (remoteBusy || state.streaming) lastBusyActivityAt = Date.now();
     drawerApi.setBusy(ids);
   } catch {
     /* offline or reconnecting: keep the last known state until the next poll */
   } finally {
     busyPollBusy = false;
+    if (!document.hidden) scheduleBusyPoll();
   }
 }
-setInterval(pollBusyChats, BUSY_POLL_MS);
+scheduleBusyPoll();
 
 // ---------- Notifications ----------
 // A notification tap or an Approve/Deny button arrives from the service worker (sw.js). The page owns chat
@@ -8362,10 +8607,12 @@ applyDockedLayout();
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") {
+    stopBusyPoll();
     // Leaving the app: what was on screen up to now was seen, wherever it came from (ghost-dot fix, 7 Nov 2026).
     if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
     return;
   }
+  scheduleBusyPoll();
   // Back on the page: the chat on screen is read, and the list picks up activity that arrived meanwhile.
   if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
   activity.onVisibilityChange();

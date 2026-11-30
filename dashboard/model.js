@@ -10,6 +10,7 @@
 // API keys are only ever held in the password field until Save; nothing here touches browser storage.
 
 import { openPopover, closePopover, showPersistentToast } from "./toast.js";
+import { createModalLifecycle } from "./modal.js";
 import { displayModelName } from "./model-name.js";
 
 const EFFORTS = [["none", "Off"], ["low", "Low"], ["medium", "Med"], ["high", "High"], ["xhigh", "XHigh"], ["max", "Max"]];
@@ -83,6 +84,8 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
   let loadingKey = "";
   let sheet = null;
   let parts = null;
+  let modal = null;
+  let providerBodySeq = 0;
   let view = 0;
   let picking = false;
 
@@ -588,10 +591,28 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
 
     sheet.append(head, pick, addPane);
     document.body.append(scrim, sheet);
-    sheet.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") close();
-    });
     parts = { scrim, back, title, current, refresh, search, list, effort, effortValue, effortRow, controls, fast, fastRow, pick, addPane };
+    modal = createModalLifecycle({
+      sheet,
+      historyKey: "hermesMiniModel",
+      fallbackFocus: chip,
+      onOpen() {
+        openPopover(parts.scrim);
+        openPopover(sheet);
+        parts.scrim.classList.add("open");
+        sheet.classList.add("open");
+        chip?.setAttribute("aria-expanded", "true");
+      },
+      onClose() {
+        sheet.classList.remove("open");
+        parts.scrim.classList.remove("open");
+        // Out of the top layer once the slide-out has played (220ms).
+        closePopover(parts.scrim, 260);
+        closePopover(sheet, 260);
+        chip?.setAttribute("aria-expanded", "false");
+        showPane("pick");
+      },
+    });
   }
 
   function showPane(which) {
@@ -783,13 +804,18 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
     const card = node("section", "model-group provider-card");
     const header = node("button", "model-provider");
     header.type = "button";
+    const body = node("div", "provider-body");
+    const bodyId = `provider-body-${++providerBodySeq}`;
+    body.id = bodyId;
+    header.setAttribute("aria-expanded", "false");
+    header.setAttribute("aria-controls", bodyId);
     header.append(node("span", "model-provider-name", row.name || row.slug));
     const connected = row.authenticated === true;
     if (connected) header.append(node("span", "provider-connected", row.is_current ? "· In use" : "· Connected"));
-    const body = node("div", "provider-body");
     header.addEventListener("click", () => {
       const next = !card.classList.contains("open");
       card.classList.toggle("open", next);
+      header.setAttribute("aria-expanded", String(next));
       if (next) body.querySelector("input")?.focus();
     });
     const custom = isCustomProvider(row);
@@ -877,23 +903,14 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
     parts.search.value = "";
     renderList();
     // Top layer (popover), scrim first so the sheet sits directly above its own dim.
-    openPopover(parts.scrim);
-    openPopover(sheet);
-    parts.scrim.classList.add("open");
-    sheet.classList.add("open");
-    chip?.setAttribute("aria-expanded", "true");
+    const opened = await modal.open();
+    if (!opened) return;
     await reload(false);
   }
 
   function close() {
-    if (!sheet) return;
-    sheet.classList.remove("open");
-    parts.scrim.classList.remove("open");
-    // Out of the top layer once the slide-out has played (220ms).
-    closePopover(parts.scrim, 260);
-    closePopover(sheet, 260);
-    chip?.setAttribute("aria-expanded", "false");
-    showPane("pick");
+    if (!sheet || !modal) return;
+    void modal.close();
   }
 
   chip?.addEventListener("click", () => void open());

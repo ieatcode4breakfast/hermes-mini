@@ -72,13 +72,16 @@ SUB_FALLBACK = "https://hermes-mini.invalid"
 # Reentrant: generate_key() holds it while it calls _load_private_key(), which takes it again.
 _lock = threading.RLock()
 _subs: list[dict[str, Any]] | None = None
+_subs_path_cached: str | None = None
 _muted: set[str] | None = None
+_muted_path_cached: str | None = None
 _private_key: Any = None
 _private_key_path: str | None = None
 _recent: dict[tuple[str, str, str], float] = {}
 _queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=200)
 _sender: threading.Thread | None = None
 _sender_lock = threading.Lock()
+_thread_state = threading.local()
 
 
 # ---------- paths ----------
@@ -168,9 +171,11 @@ def _write_subscriptions(subs: list[dict[str, Any]]) -> None:
 
 
 def _load() -> list[dict[str, Any]]:
-    global _subs
-    if _subs is None:
+    global _subs, _subs_path_cached
+    path = str(_subs_path())
+    if _subs is None or _subs_path_cached != path:
         _subs = _read_subscriptions()
+        _subs_path_cached = path
     return _subs
 
 
@@ -202,9 +207,11 @@ def _read_muted() -> set[str]:
 
 
 def _load_muted() -> set[str]:
-    global _muted
-    if _muted is None:
+    global _muted, _muted_path_cached
+    path = str(_muted_path())
+    if _muted is None or _muted_path_cached != path:
         _muted = _read_muted()
+        _muted_path_cached = path
     return _muted
 
 
@@ -504,6 +511,15 @@ def vapid_headers(endpoint: str) -> dict[str, str]:
 
 
 def _post(endpoint: str, body: bytes) -> int:
+    if getattr(_thread_state, "in_drain", False):
+        client = getattr(_thread_state, "client", None)
+        if client is None:
+            import httpx
+
+            client = httpx.Client(timeout=10.0)
+            _thread_state.client = client
+        response = client.post(endpoint, content=body, headers=vapid_headers(endpoint))
+        return int(response.status_code)
     import httpx
 
     with httpx.Client(timeout=10.0) as client:
@@ -543,15 +559,28 @@ def _broadcast(payload: dict[str, Any]) -> None:
 
 
 def _drain() -> None:
-    while True:
-        item = _queue.get()
-        try:
-            if item is not None:
+    _thread_state.in_drain = True
+    _thread_state.client = None
+    try:
+        while True:
+            item = _queue.get()
+            try:
+                if item is None:
+                    break
                 _broadcast(item)
-        except Exception as exc:  # noqa: BLE001 - the sender thread must never die
-            log.warning("push: broadcast failed: %s", exc)
-        finally:
-            _queue.task_done()
+            except Exception as exc:  # noqa: BLE001 - the sender thread must never die
+                log.warning("push: broadcast failed: %s", exc)
+            finally:
+                _queue.task_done()
+    finally:
+        _thread_state.in_drain = False
+        client = getattr(_thread_state, "client", None)
+        _thread_state.client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _ensure_sender() -> None:

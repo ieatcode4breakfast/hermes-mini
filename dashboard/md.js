@@ -73,6 +73,22 @@ function highlightCode(text, name) {
   }
 }
 
+// True unless `raw` opens a GFM fence (``` or ~~~) that does not yet have its closing fence line.
+function isClosedFence(raw) {
+  if (typeof raw !== "string") return true;
+  const open = /^ {0,3}(`{3,}|~{3,})/.exec(raw);
+  if (!open) return true; // indented code block, not a fenced block
+  const nl = raw.indexOf("\n");
+  if (nl === -1) return false;
+  const fence = open[1];
+  const bodyAndClose = raw.slice(nl + 1).replace(/\n+$/, "");
+  const lastNl = bodyAndClose.lastIndexOf("\n");
+  const lastLine = lastNl === -1 ? bodyAndClose : bodyAndClose.slice(lastNl + 1);
+  return new RegExp(`^ {0,3}${fence[0]}{${fence.length},}[ \\t]*$`).test(lastLine);
+}
+
+let streamingRender = false;
+
 // ---------- numeric table columns ----------
 
 // Markup characters that can surround a value in a cell (**$1,234**, `12`).
@@ -119,9 +135,11 @@ const marked = new Marked({
   breaks: true, // chat style: a single newline is a line break
   async: false,
   renderer: {
-    code({ text, lang }) {
+    code({ text, lang, raw }) {
       const name = languageName(lang);
-      const body = highlightCode(text.replace(/\n$/, ""), name);
+      const code = text.replace(/\n$/, "");
+      // Avoid re-running highlight.js every 60 ms on an unclosed fence while streaming; highlight once closed or finished.
+      const body = streamingRender && !isClosedFence(raw) ? escapeHtml(code) : highlightCode(code, name);
       return `<pre><code class="hljs${name ? ` language-${name}` : ""}">${body}</code></pre>\n`;
     },
     table(token) {
@@ -243,13 +261,17 @@ function harden(body) {
 
 // ---------- public API ----------
 
-export function render(source) {
+export function render(source, { streaming = false } = {}) {
   const text = String(source ?? "").replace(/\u0000/g, "").replace(/\r\n?/g, "\n");
+  const prevStreaming = streamingRender;
+  streamingRender = Boolean(streaming);
   try {
     const dirty = marked.parse(text);
     return harden(DOMPurify.sanitize(dirty, SANITIZE));
   } catch {
     return `<p>${escapeHtml(text).replace(/\n/g, "<br>")}</p>`;
+  } finally {
+    streamingRender = prevStreaming;
   }
 }
 

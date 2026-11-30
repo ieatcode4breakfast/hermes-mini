@@ -5,7 +5,8 @@
 // correct because those files are the app. The computer viewer and its noVNC runtime are OPTIONAL_CORE:
 // each is precached on its own, and a failure there is ignored, so a desktop module that is absent can
 // never fail the app install. They are fetched on demand the first time the viewer opens anyway.
-const CACHE = "hermes-mini-v133";
+const CACHE = "hermes-mini-v134";
+const NETWORK_TIMEOUT_MS = 1200;
 const SCOPE_PATH = new URL("./", self.location.href).pathname;
 // The app is served at /dashboard-plugins/hermes-mini/ but its API lives at /api/plugins/hermes-mini/
 // (any reverse-proxy prefix in front of both is preserved). Same split app.js makes for PREFIX.
@@ -38,6 +39,7 @@ const CORE = [
   "media-path.js",
   "model.js",
   "approvals.js",
+  "modal.js",
   "model-name.js",
   "identity-edit.js",
   "share-target.js",
@@ -46,9 +48,6 @@ const CORE = [
   "favicon-64.png",
   "avatar-placeholder.png",
   "icon-192.png",
-  "badge-96.png",
-  "icon-512.png",
-  "icon-maskable-512.png",
   "vendor/marked.esm.js",
   "vendor/purify.es.mjs",
   "vendor/highlight/core.min.js",
@@ -56,8 +55,15 @@ const CORE = [
   "vendor/highlight/languages/shell.min.js",
   "vendor/highlight/languages/python.min.js",
   "vendor/highlight/languages/javascript.min.js",
-  "vendor/highlight/languages/typescript.min.js",
   "vendor/highlight/languages/json.min.js",
+];
+// Optional assets and secondary highlight languages. Each file is precached individually so one
+// transient failure never aborts core installation, while still warming the cache when online.
+const OPTIONAL_CORE = [
+  "badge-96.png",
+  "icon-512.png",
+  "icon-maskable-512.png",
+  "vendor/highlight/languages/typescript.min.js",
   "vendor/highlight/languages/yaml.min.js",
   "vendor/highlight/languages/sql.min.js",
   "vendor/highlight/languages/xml.min.js",
@@ -66,10 +72,6 @@ const CORE = [
   "vendor/highlight/languages/markdown.min.js",
   "vendor/highlight/languages/go.min.js",
   "vendor/highlight/languages/rust.min.js",
-];
-// Optional desktop viewer. Every module rfb.js imports is listed so the viewer also opens offline, but
-// these never block the core install.
-const OPTIONAL_CORE = [
   "computer/screen.css",
   "computer/screen.js",
   "computer/trackpad.js",
@@ -192,6 +194,13 @@ async function receiveShare(request) {
   return Response.redirect(new URL(`${SCOPE_PATH}index.html?shared=1`, self.location.origin).href, 303);
 }
 
+function isImmutableAsset(name) {
+  return name.startsWith("vendor/")
+    || name.startsWith("computer/vendor/")
+    || /\.(?:png|svg|ico|webp|woff2?|ttf|otf)$/i.test(name)
+    || name === "pwa.json";
+}
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
@@ -206,8 +215,21 @@ self.addEventListener("fetch", (event) => {
   else return;
   if (!SHELL_SET.has(name)) return; // not a shell file: let the browser go to the network
 
-  // Network first (revalidating past the HTTP cache), so a change on the server shows on the next load. The
-  // cached copy is the fallback when offline or when the network takes longer than 4 s.
+  // Cache-first for immutable third-party vendor files, icons, and fonts (versioned via CACHE).
+  if (isImmutableAsset(name)) {
+    event.respondWith(
+      caches.open(CACHE).then(async (cache) => {
+        const hit = await cache.match(request);
+        if (hit) return hit;
+        const response = await fetch(request);
+        if (response.ok) cache.put(request, response.clone());
+        return response;
+      }),
+    );
+    return;
+  }
+
+  // Network-first for own HTML/JS/CSS with a short fallback timeout to cache on slow mobile links.
   event.respondWith(
     caches.open(CACHE).then((cache) => {
       const network = fetch(request, { cache: "no-cache" }).then((response) => {
@@ -215,7 +237,7 @@ self.addEventListener("fetch", (event) => {
         return response;
       });
       const fallback = () => cache.match(request).then((hit) => hit || network);
-      const timeout = new Promise((resolve) => setTimeout(resolve, 4000)).then(fallback);
+      const timeout = new Promise((resolve) => setTimeout(resolve, NETWORK_TIMEOUT_MS)).then(fallback);
       return Promise.race([network.catch(fallback), timeout]);
     }),
   );

@@ -109,7 +109,10 @@ class IdentityEditFrontendTest(unittest.TestCase):
         self.assertIn('const trigger = $("profileBtn");', self.edit)
         self.assertIn("createIdentityEditor({ rpc, identityApi, api, showToast });", self.app)
         self.assertIn('els.inboxBtn.addEventListener("click", toggleInbox);', self.app)
-        self.assertIn('els.inboxBtn.addEventListener("keydown", (event) => {', self.app)
+        # The Inbox trigger is a native <button>: Enter and Space already fire click, so a manual
+        # keydown handler would toggle it twice.
+        self.assertNotIn('els.inboxBtn.addEventListener("keydown"', self.app)
+        self.assertIn('<button id="inboxBtn" class="identity-btn" type="button"', self.html)
 
     def test_service_worker_precaches_the_module(self):
         sw = (DASHBOARD / "sw.js").read_text(encoding="utf-8")

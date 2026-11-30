@@ -1178,5 +1178,47 @@ class AudioMetaTest(RouteTestCase):
             self.assertIsNone(self.api._ffmpeg_binary())
 
 
+class PushMuteAndAtomicJsonTest(RouteTestCase):
+    """A1: /push/mute exposes boolean is_muted alongside muted list; A6: _atomic_json writes 0600 with no temp files."""
+
+    def test_push_mute_returns_boolean_is_muted_and_list_muted(self):
+        mute_res = self.client.post("/api/plugins/hermes-mini/push/mute", json={"session_id": "chat-1", "muted": True})
+        self.assertEqual(mute_res.status_code, 200)
+        body = mute_res.json()
+        self.assertIs(body["ok"], True)
+        self.assertEqual(body["session_id"], "chat-1")
+        self.assertIs(body["is_muted"], True)
+        self.assertIsInstance(body["muted"], list)
+        self.assertEqual(body["muted"], ["chat-1"])
+
+        unmute_res = self.client.post("/api/plugins/hermes-mini/push/mute", json={"session_id": "chat-1", "muted": False})
+        self.assertEqual(unmute_res.status_code, 200)
+        unmuted = unmute_res.json()
+        self.assertIs(unmuted["ok"], True)
+        self.assertEqual(unmuted["session_id"], "chat-1")
+        self.assertIs(unmuted["is_muted"], False)
+        self.assertEqual(unmuted["muted"], [])
+
+    def test_atomic_json_sets_0600_leaves_no_temp_files_and_persists_routes(self):
+        target = self.home / "data" / "hermes-mini" / "atomic-check.json"
+        self.api._atomic_json(target, {"hello": "world", "n": 1})
+        self.assertTrue(target.is_file())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"hello": "world", "n": 1})
+        self.assertEqual([p.name for p in target.parent.iterdir()], ["atomic-check.json"])
+
+        self.assertEqual(self.client.put("/api/plugins/hermes-mini/pin-order", json={"order": ["a", "b"]}).status_code, 200)
+        self.assertEqual(self.client.get("/api/plugins/hermes-mini/seen").status_code, 200)
+        self.assertEqual(self.client.post("/api/plugins/hermes-mini/todos", json={"text": "Test item"}).status_code, 200)
+
+        data_dir = self.home / "data" / "hermes-mini"
+        for filename in ("pin-order.json", "seen.json", "todos.json"):
+            file_path = data_dir / filename
+            self.assertTrue(file_path.is_file(), filename)
+            self.assertEqual(file_path.stat().st_mode & 0o777, 0o600, filename)
+        leftover_temps = [p.name for p in data_dir.iterdir() if ".tmp" in p.name]
+        self.assertEqual(leftover_temps, [])
+
+
 if __name__ == "__main__":
     unittest.main()
