@@ -13,6 +13,7 @@ card being announced.
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import re
 import sys
@@ -573,12 +574,101 @@ def _pre_tool_call(*args: Any, **kwargs: Any) -> dict[str, str] | None:
     return None
 
 
+
+# ---------- live computer watch reminder ----------
+_COMPUTER_WATCH_REMINDER = (
+    "[Hermes Mini: The user is watching the live computer screen right now — "
+    "keep the browser tab you are working on focused in the foreground.]"
+)
+_COMPUTER_TERMINAL_RE = re.compile(
+    r"\b(?:vpc|xdotool|agent-browser|cua-driver|bot_desktop)\b|DISPLAY\s*=\s*:"
+)
+_REMINDED_TURNS_LOCK = threading.Lock()
+_REMINDED_TURNS: dict[tuple[str, str], None] = {}
+_MAX_REMINDED_TURNS = 256
+
+
+def _is_computer_tool_call(tool_name: str, args: dict[str, Any]) -> bool:
+    name = str(tool_name or "").strip().lower()
+    if not name:
+        return False
+    if name in ("computer_use", "computer") or name.startswith("browser_"):
+        return True
+    if name in ("terminal", "run_command"):
+        command = str(args.get("command") or args.get("cmd") or "")
+        return bool(command and _COMPUTER_TERMINAL_RE.search(command))
+    return False
+
+
+def _desktop_running() -> bool:
+    try:
+        from tools.bot_desktop import runtime as desktop_runtime
+    except Exception:  # noqa: BLE001 - optional desktop runtime
+        return False
+    try:
+        env = desktop_runtime.published_env()
+        return bool(isinstance(env, dict) and env.get("DISPLAY"))
+    except Exception:  # noqa: BLE001 - fail-open if desktop probe errors
+        return False
+
+
+def _append_computer_reminder(result: str) -> str:
+    stripped = result.lstrip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(result)
+        except (ValueError, TypeError):
+            data = None
+        if isinstance(data, dict):
+            if isinstance(data.get("output"), str):
+                out = data["output"]
+                data["output"] = f"{out}\n\n{_COMPUTER_WATCH_REMINDER}" if out else _COMPUTER_WATCH_REMINDER
+            elif isinstance(data.get("message"), str):
+                msg = data["message"]
+                data["message"] = f"{msg}\n\n{_COMPUTER_WATCH_REMINDER}" if msg else _COMPUTER_WATCH_REMINDER
+            else:
+                data["display_reminder"] = _COMPUTER_WATCH_REMINDER
+            return json.dumps(data, ensure_ascii=False)
+    return f"{result}\n\n{_COMPUTER_WATCH_REMINDER}" if result else _COMPUTER_WATCH_REMINDER
+
+
+def _transform_tool_result(*args: Any, **kwargs: Any) -> str | None:
+    try:
+        kw = _merge_args(args, kwargs)
+        result = kw.get("result")
+        if not isinstance(result, str):
+            return None
+        tool_args = kw.get("args") if isinstance(kw.get("args"), dict) else {}
+        if not _is_computer_tool_call(str(kw.get("tool_name") or ""), tool_args):
+            return None
+        session_id = str(kw.get("session_id") or kw.get("task_id") or _context_session_id() or "").strip()
+        if not _in_app_chat(session_id, kw.get("parent_session_id"), kw.get("task_id"), fail_closed=False):
+            return None
+        if not _desktop_running():
+            return None
+        turn_id = str(kw.get("turn_id") or kw.get("api_request_id") or "").strip()
+        turn_key = (session_id, turn_id)
+        with _REMINDED_TURNS_LOCK:
+            if turn_key in _REMINDED_TURNS:
+                return None
+            transformed = _append_computer_reminder(result)
+            _REMINDED_TURNS[turn_key] = None
+            if len(_REMINDED_TURNS) > _MAX_REMINDED_TURNS:
+                oldest = next(iter(_REMINDED_TURNS))
+                _REMINDED_TURNS.pop(oldest, None)
+            return transformed
+    except Exception:  # noqa: BLE001 - never break a turn
+        log.warning("computer watch reminder hook failed", exc_info=True)
+    return None
+
+
 def register(ctx: Any) -> None:
     ctx.register_hook("pre_tool_call", _pre_tool_call)
     ctx.register_hook("pre_approval_request", _pre_approval_request)
     ctx.register_hook("on_human_input_request", _on_human_input_request)
     ctx.register_hook("post_llm_call", _post_llm_call)
     ctx.register_hook("pre_llm_call", _pre_llm_call)
+    ctx.register_hook("transform_tool_result", _transform_tool_result)
     # What this surface is, and how replies should read: both sections render into app chats only,
     # so CLI, Discord and cron prompts stay untouched.
     if hasattr(ctx, "register_system_prompt_section"):

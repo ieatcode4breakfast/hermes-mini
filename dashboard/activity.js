@@ -28,6 +28,22 @@ const VALID_STOP_REASONS = new Set(["user", "interrupted", "error"]);
 
 let treeSeq = 0;
 
+const COMPUTER_TERMINAL_RE = /\b(?:vpc|xdotool|agent-browser|cua-driver|bot_desktop)\b|DISPLAY\s*=\s*:/;
+
+export function isComputerToolCall(name, args) {
+  const rawName = String(name || "").trim().toLowerCase();
+  if (!rawName) return false;
+  if (rawName === "computer_use" || rawName === "computer" || rawName.startsWith("browser_")) {
+    return true;
+  }
+  if (rawName === "terminal" || rawName === "run_command") {
+    const rec = args && typeof args === "object" ? args : {};
+    const command = String(rec.command || rec.cmd || "");
+    return Boolean(command && COMPUTER_TERMINAL_RE.test(command));
+  }
+  return false;
+}
+
 export function normalizeMatch(text) {
   return String(text || "").replace(/\s+/g, " ").trim().toLowerCase().slice(0, MATCH_CHARS);
 }
@@ -642,6 +658,9 @@ export function createActivity(deps = {}) {
     fetchMedia = null,
     openViewer = null,
     formatTime = () => "",
+    mountInlineComputer = null,
+    destroyInlineComputer = null,
+    isComputerOpen = () => false,
     isHidden = () => (typeof document !== "undefined" ? Boolean(document.hidden) : false),
     nowMs = () => Date.now(),
     perfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now()),
@@ -1333,6 +1352,36 @@ export function createActivity(deps = {}) {
     }
   }
 
+
+  function ensureInlineComputerMount(tree) {
+    if (!tree || tree.status !== "running" || tree !== active) return;
+    if (!tree.hasComputerActivity || isComputerOpen()) return;
+    if (!tree.inlineScreenEl) {
+      if (!tree.bodyEl) return;
+      const wrap = createElNode("div", "activity-inline-screen-wrap");
+      wrap.hidden = true;
+      tree.inlineScreenEl = wrap;
+      if (tree.stoppedEl && tree.stoppedEl.parentNode === tree.bodyEl) {
+        tree.bodyEl.insertBefore(wrap, tree.stoppedEl);
+      } else {
+        tree.bodyEl.append(wrap);
+      }
+    }
+    if (typeof mountInlineComputer === "function") void mountInlineComputer(tree.inlineScreenEl);
+  }
+
+  function teardownInlineComputer(tree = active, { clearActivity = true } = {}) {
+    if (typeof destroyInlineComputer === "function") destroyInlineComputer();
+    if (!tree) return;
+    if (clearActivity) tree.hasComputerActivity = false;
+    if (tree.inlineScreenEl) {
+      tree.inlineScreenEl.textContent = "";
+      tree.inlineScreenEl.hidden = true;
+      tree.inlineScreenEl.remove();
+      tree.inlineScreenEl = null;
+    }
+  }
+
   function buildArtifactPayload(name, args, payload) {
     return payload && typeof payload === "object"
       ? { ...payload, name: payload.name || name, args: payload.args || args }
@@ -1343,6 +1392,10 @@ export function createActivity(deps = {}) {
     if (!active || active.status !== "running") return;
     if (label) startPlaceholder(label);
     recordToolArtifacts(buildArtifactPayload(name, args, payload));
+    if (isComputerToolCall(name, args)) {
+      active.hasComputerActivity = true;
+      ensureInlineComputerMount(active);
+    }
     active.events.push({
       kind: "tool",
       name: String(name || ""),
@@ -1409,6 +1462,7 @@ export function createActivity(deps = {}) {
     if (!active) return null;
     const tree = active;
     active = null;
+    teardownInlineComputer(tree);
     clearTimer(tree);
     tree.token += 1;
     tree.inflight = false;
@@ -1503,6 +1557,7 @@ export function createActivity(deps = {}) {
     if (!tree) return null;
     active = null;
     pendingAnchorTree = null;
+    teardownInlineComputer(tree);
     clearTimer(tree);
     tree.token += 1;
     tree.inflight = false;
@@ -1537,6 +1592,7 @@ export function createActivity(deps = {}) {
 
   function abandonActive({ removeDom = false } = {}) {
     if (active) {
+      teardownInlineComputer(active);
       clearTimer(active);
       active.token += 1;
       active.inflight = false;
@@ -1625,6 +1681,10 @@ export function createActivity(deps = {}) {
     }
     active = restored;
     if (restored.status === "running") {
+      if ((restored.events || []).some((ev) => ev && ev.kind === "tool" && isComputerToolCall(ev.name, ev.args))) {
+        restored.hasComputerActivity = true;
+        ensureInlineComputerMount(restored);
+      }
       scheduleCheck(restored, QUIET_POLL_MS);
     }
     return restored;
@@ -1669,6 +1729,7 @@ export function createActivity(deps = {}) {
     const prunedIds = new Set();
     if (active && (!active.sid || active.sid === sid) && (!hasBefore || (Number(active.startedAt) || 0) <= beforeTs)) {
       prunedIds.add(active.id);
+      teardownInlineComputer(active);
       clearTimer(active);
       active.token += 1;
       active.inflight = false;
@@ -1757,6 +1818,8 @@ export function createActivity(deps = {}) {
     onVisibilityChange,
     deleteSession,
     pruneSessionFrom,
+    hideInlineComputer: () => teardownInlineComputer(active, { clearActivity: false }),
+    resumeInlineComputer: () => ensureInlineComputerMount(active),
     _debugActive: () => active,
   };
 }

@@ -7,7 +7,7 @@ export const botScreenHtml = (NAME) => `
     <button id="bsBack" class="bs-back" type="button" aria-label="Back to chat" title="Back to chat">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
     </button>
-    <h2 id="bsTitle" class="bs-title"><span class="bs-title-text">${NAME}'s Computer</span><svg class="bs-title-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></h2>
+    <h2 id="bsTitle" class="bs-title"><span class="bs-title-text">Remote Computer</span><svg class="bs-title-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></h2>
   </header>
 
   <p id="bsBanner" class="bs-banner" role="status" hidden></p>
@@ -36,18 +36,18 @@ export const botScreenHtml = (NAME) => `
            watching takes control, so Hand Back is the only lease action left, and its ring counts down the last 5 s
            before the automatic hand-back. -->
       <div class="bs-lease-group">
-        <span id="bsLease" class="bs-badge" data-owner="agent" aria-live="polite">${NAME}'s in control</span>
+        <span id="bsLease" class="bs-badge" data-owner="agent" aria-live="polite">${NAME} is in control</span>
         <button id="bsHandback" class="bs-btn" type="button" hidden>Hand Back</button>
       </div>
-      <div class="bs-controls" role="toolbar" aria-label="${NAME}'s Computer controls">
+      <div class="bs-controls" role="toolbar" aria-label="Remote Computer controls">
         <button id="bsReconnect" class="bs-btn bs-icon-btn" type="button" aria-label="Reconnect" title="Reconnect">
           <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
         </button>
         <!-- Clipboard while you hold control: paste yours in, copy the desktop's out. -->
-        <button id="bsCopy" class="bs-btn bs-icon-btn" type="button" aria-label="Copy from ${NAME}'s computer" title="Copy from ${NAME}'s computer" hidden>
+        <button id="bsCopy" class="bs-btn bs-icon-btn" type="button" aria-label="Copy from Remote Computer" title="Copy from Remote Computer" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
         </button>
-        <button id="bsPaste" class="bs-btn bs-icon-btn" type="button" aria-label="Paste into ${NAME}'s computer" title="Paste into ${NAME}'s computer" hidden>
+        <button id="bsPaste" class="bs-btn bs-icon-btn" type="button" aria-label="Paste into Remote Computer" title="Paste into Remote Computer" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11v6M9 14l3 3 3-3"/></svg>
         </button>
         <button id="bsKeyboard" class="bs-btn bs-icon-btn" type="button" aria-label="Open remote keyboard" title="Keyboard">

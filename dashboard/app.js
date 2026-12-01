@@ -106,8 +106,8 @@ function applyAgentBranding() {
   if (name) name.textContent = AGENT;
   if (els.input) els.input.placeholder = `Message ${AGENT}`;
   if (els.screenBtn) {
-    els.screenBtn.setAttribute("aria-label", `${AGENT}'s Computer`);
-    els.screenBtn.title = `${AGENT}'s Computer`;
+    els.screenBtn.setAttribute("aria-label", "Remote Computer");
+    els.screenBtn.title = "Remote Computer";
   }
   const restartBtn = $("restartBtn");
   if (restartBtn) {
@@ -7786,7 +7786,11 @@ const isDocked = () => dockedQuery.matches;
 const botScreen = {
   ready: null,
   isOpen: () => Boolean(botScreen.ready && botScreen.ready.isOpen()),
-  open: () => ensureBotScreen().then((screen) => screen.open()),
+  open: () => {
+    inlineComputer.destroy();
+    if (typeof activity !== "undefined") activity.hideInlineComputer?.();
+    return ensureBotScreen().then((screen) => screen.open());
+  },
   close: () => (botScreen.ready ? botScreen.ready.close() : Promise.resolve()),
   dockedChanged: (docked) => botScreen.ready?.dockedChanged(docked),
   onDisplayEvent: (type, payload) => botScreen.ready?.onDisplayEvent(type, payload),
@@ -7806,8 +7810,54 @@ function botScreenDeps() {
       ready: Boolean(state.wsReady && state.ws && state.ws.readyState === WebSocket.OPEN),
       epoch: state.connectionEpoch,
     }),
+    onClose: () => {
+      if (typeof activity !== "undefined") activity.resumeInlineComputer();
+    },
   };
 }
+
+let inlineComputerLoading = null;
+let inlineComputerSeq = 0;
+const inlineComputer = {
+  ready: null,
+  isActive: () => Boolean(inlineComputer.ready && inlineComputer.ready.isActive()),
+  mount(containerEl) {
+    if (!containerEl || botScreen.isOpen()) return Promise.resolve();
+    const seq = ++inlineComputerSeq;
+    if (inlineComputer.ready) return inlineComputer.ready.mount(containerEl);
+    if (!inlineComputerLoading) {
+      inlineComputerLoading = import("./computer/inline-stream.js")
+        .then(({ createInlineStream }) => {
+          inlineComputer.ready = createInlineStream({
+            rpc,
+            agentName: () => AGENT,
+            getConnection: () => ({
+              ready: Boolean(state.wsReady && state.ws && state.ws.readyState === WebSocket.OPEN),
+              epoch: state.connectionEpoch,
+            }),
+            onOpenFull: () => {
+              if (typeof activity !== "undefined") activity.hideInlineComputer();
+              else inlineComputer.destroy();
+              void botScreen.open();
+            },
+          });
+          return inlineComputer.ready;
+        })
+        .catch(() => {
+          inlineComputerLoading = null;
+          return null;
+        });
+    }
+    return inlineComputerLoading.then((stream) => {
+      if (!stream || seq !== inlineComputerSeq || botScreen.isOpen()) return;
+      return stream.mount(containerEl);
+    });
+  },
+  destroy() {
+    inlineComputerSeq += 1;
+    inlineComputer.ready?.destroy();
+  },
+};
 
 let botScreenLoading = null;
 function ensureBotScreen() {
@@ -7982,6 +8032,9 @@ const activity = createActivity({
   fetchMedia,
   openViewer,
   formatTime: messageTimeLabel,
+  mountInlineComputer: (containerEl) => inlineComputer.mount(containerEl),
+  destroyInlineComputer: () => inlineComputer.destroy(),
+  isComputerOpen: () => botScreen.isOpen(),
 });
 // The Search panel: chat titles and message text across the app's chats, read from /search on every query. A chat hit
 // opens that chat; a message hit opens it at that message through the same openTarget the Inbox uses.

@@ -50,6 +50,7 @@ class ModuleGraphTest(unittest.TestCase):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         self.assertNotRegex(app, r'^\s*import\s+\{[^}]*\}\s+from\s+"\./computer/screen\.js"')
         self.assertIn('import("./computer/screen.js")', app)
+        self.assertIn('import("./computer/inline-stream.js")', app)
 
     def test_identity_module_is_imported_statically(self):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
@@ -79,6 +80,7 @@ class ServiceWorkerTest(unittest.TestCase):
     def test_computer_files_are_optional(self):
         optional = self._list_between("const OPTIONAL_CORE = [", "];")
         self.assertIn("computer/screen.js", optional)
+        self.assertIn("computer/inline-stream.js", optional)
         self.assertIn("computer/screen.css", optional)
 
     def test_scope_and_api_path(self):
@@ -2209,6 +2211,311 @@ class StreamingFeelPolishTest(unittest.TestCase):
         self.assertIn("function scheduleStreamPauseThinking(turn)", app)
         self.assertIn("scheduleStreamPauseThinking(turn);", app)
         self.assertIn("if (turn.pauseTimer) clearTimeout(turn.pauseTimer);", app)
+
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class InlineComputerStreamTests(unittest.TestCase):
+    """Inline watch-only stream mounts below activity steps, hides when full screen is open, and cleans up."""
+
+    def test_activity_computer_detection_and_lifecycle(self):
+        activity_uri = (DASHBOARD / "activity.js").as_uri()
+        inline_uri = (DASHBOARD / "computer" / "inline-stream.js").as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ createActivity, isComputerToolCall }} from {activity_uri!r};
+import {{ createInlineStream }} from {inline_uri!r};
+
+// 1. Computer tool detection
+assert.equal(isComputerToolCall("computer_use", {{}}), true);
+assert.equal(isComputerToolCall("computer", {{}}), true);
+assert.equal(isComputerToolCall("browser_navigate", {{}}), true);
+assert.equal(isComputerToolCall("terminal", {{ command: "vpc click 10 10" }}), true);
+assert.equal(isComputerToolCall("run_command", {{ command: "DISPLAY=:99 xdotool key Return" }}), true);
+assert.equal(isComputerToolCall("terminal", {{ command: "agent-browser open https://example.com" }}), true);
+assert.equal(isComputerToolCall("terminal", {{ command: "ls -la" }}), false);
+assert.equal(isComputerToolCall("read_file", {{ path: "/tmp/a" }}), false);
+
+// Minimal DOM harness
+function makeEl(tag = "div", cls = "", text = "") {{
+  const children = [];
+  const listeners = new Map();
+  const attrs = new Map();
+  const el = {{
+    tagName: tag.toUpperCase(),
+    className: cls,
+    textContent: text,
+    hidden: false,
+    dataset: {{}},
+    children,
+    parentNode: null,
+    ownerDocument: null,
+    classList: {{
+      _s: new Set(cls ? cls.split(/\\s+/) : []),
+      add: (...xs) => xs.forEach((x) => el.classList._s.add(x)),
+      remove: (...xs) => xs.forEach((x) => el.classList._s.delete(x)),
+      toggle: (x, f) => (f === undefined ? (el.classList._s.has(x) ? el.classList._s.delete(x) : el.classList._s.add(x)) : (f ? el.classList._s.add(x) : el.classList._s.delete(x))),
+      contains: (x) => el.classList._s.has(x),
+    }},
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: (k) => attrs.get(k) ?? null,
+    append(...nodes) {{
+      for (const n of nodes) {{
+        if (typeof n === "string") continue;
+        n.parentNode = el;
+        children.push(n);
+      }}
+    }},
+    insertBefore(n, ref) {{
+      n.parentNode = el;
+      const idx = children.indexOf(ref);
+      if (idx >= 0) children.splice(idx, 0, n);
+      else children.push(n);
+    }},
+    insertAdjacentHTML() {{}},
+    remove() {{
+      if (el.parentNode) {{
+        const i = el.parentNode.children.indexOf(el);
+        if (i >= 0) el.parentNode.children.splice(i, 1);
+        el.parentNode = null;
+      }}
+    }},
+    addEventListener(t, fn) {{
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    }},
+    dispatchEvent(ev) {{
+      for (const fn of listeners.get(ev.type) || []) fn(ev);
+    }},
+    querySelector(selector) {{
+      const clsName = selector.startsWith(".") ? selector.slice(1) : "";
+      for (const c of children) {{
+        if (clsName && (c.classList.contains(clsName) || String(c.className || "").split(/\\s+/).includes(clsName))) return c;
+        const nested = c.querySelector(selector);
+        if (nested) return nested;
+      }}
+      return null;
+    }},
+  }};
+  return el;
+}}
+
+globalThis.document = {{
+  hidden: false,
+  createElement: (tag) => makeEl(tag),
+}};
+
+// 2. createActivity mounts inline stream only when botScreen is closed, and destroys on finish/stop/clear
+let fullOpen = false;
+let mountedEl = null;
+let destroyCount = 0;
+const logEl = makeEl("div", "log");
+
+const act = createActivity({{
+  el: (tag, cls, txt) => makeEl(tag, cls, txt),
+  logEl,
+  api: null,
+  getStoredId: () => "s1",
+  isComputerOpen: () => fullOpen,
+  mountInlineComputer: (container) => {{ mountedEl = container; }},
+  destroyInlineComputer: () => {{ destroyCount += 1; mountedEl = null; }},
+}});
+
+// When full computer is open, do NOT mount
+fullOpen = true;
+act.startTurn("t1");
+act.ensureActiveTree({{ turnId: "t1" }});
+act.onToolStart("browser_navigate", {{ url: "https://example.com" }}, "Opening");
+assert.equal(mountedEl, null);
+
+// When full computer is closed, mount below stepsEl
+fullOpen = false;
+act.onToolStart("browser_click", {{}}, "Clicking");
+assert.ok(mountedEl);
+assert.equal(mountedEl.className, "activity-inline-screen-wrap");
+assert.equal(act._debugActive().bodyEl.children.indexOf(mountedEl) > act._debugActive().bodyEl.children.indexOf(act._debugActive().stepsEl), true);
+
+// Finalize destroys and removes inline container
+act.finalizeActiveForBubble({{ expectReply: false }});
+assert.equal(destroyCount, 1);
+assert.equal(mountedEl, null);
+
+// Chat switch (clearLogState) destroys active inline stream
+act.startTurn("t2");
+act.ensureActiveTree({{ turnId: "t2" }});
+act.onToolStart("computer_use", {{}}, "Using computer");
+assert.ok(mountedEl);
+act.clearLogState();
+assert.equal(destroyCount, 2);
+assert.equal(mountedEl, null);
+
+// 3. createInlineStream: stopped desktop stays hidden without errors; running desktop mounts viewOnly and cleans up
+const rpcCalls = [];
+let desktopRunning = false;
+let rfbDisconnected = 0;
+let wsClosed = 0;
+let openedFull = 0;
+
+class FakeRFB {{
+  constructor(host, ws, opts) {{
+    this.host = host;
+    this.ws = ws;
+    this.opts = opts;
+    this.listeners = new Map();
+    FakeRFB.last = this;
+  }}
+  addEventListener(t, fn) {{ this.listeners.set(t, fn); }}
+  disconnect() {{ rfbDisconnected += 1; }}
+}}
+
+const stream = createInlineStream({{
+  agentName: () => "Hermes",
+  getConnection: () => ({{ ready: true, epoch: 1 }}),
+  rpc: async (method, params) => {{
+    rpcCalls.push({{ method, params }});
+    if (method === "display.status") return {{ supported: true, installed: true, running: desktopRunning }};
+    if (method === "display.observe") return {{ ticket: "tkt-1", path: "/api/display/ws", viewer_id: "inline-v1" }};
+    throw new Error("unexpected rpc: " + method);
+  }},
+  importRfb: async () => ({{ default: FakeRFB }}),
+  createWebSocket: (url) => ({{
+    url,
+    readyState: 1,
+    binaryType: "",
+    close() {{ wsClosed += 1; this.readyState = 3; }},
+  }}),
+  onOpenFull: () => {{ openedFull += 1; }},
+}});
+
+const wrap = makeEl("div", "activity-inline-screen-wrap");
+wrap.hidden = true;
+wrap.ownerDocument = globalThis.document;
+
+// Desktop stopped -> stays hidden, no observe call
+await stream.mount(wrap);
+assert.equal(stream.isActive(), false);
+assert.equal(wrap.hidden, true);
+assert.equal(rpcCalls.some((c) => c.method === "display.observe"), false);
+
+// Desktop running -> mounts viewOnly RFB, never touches lease
+desktopRunning = true;
+await stream.mount(wrap);
+assert.equal(stream.isActive(), true);
+assert.equal(wrap.hidden, false);
+assert.equal(FakeRFB.last.viewOnly, true);
+assert.equal(FakeRFB.last.scaleViewport, true);
+assert.equal(FakeRFB.last.clipViewport, false);
+assert.equal(rpcCalls.some((c) => c.method.startsWith("display.lease")), false);
+
+// Tap overlay destroys first, then opens full screen
+const tapBtn = wrap.querySelector(".activity-inline-screen-tap");
+assert.ok(tapBtn);
+tapBtn.dispatchEvent({{ type: "click", preventDefault() {{}}, stopPropagation() {{}} }});
+assert.equal(stream.isActive(), false);
+assert.equal(wrap.hidden, true);
+assert.equal(rfbDisconnected, 1);
+assert.equal(wsClosed, 1);
+assert.equal(openedFull, 1);
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_inline_computer_resumes_after_closing_full_screen_while_running(self):
+        script = f"""
+import assert from "node:assert/strict";
+import {{ createActivity }} from "file://{DASHBOARD / "activity.js"}";
+
+function makeEl(tag, cls = "") {{
+  const el = {{
+    tagName: tag.toUpperCase(),
+    className: cls,
+    dataset: {{}},
+    hidden: false,
+    children: [],
+    parentNode: null,
+    style: {{}},
+    attributes: {{}},
+    setAttribute(k, v) {{ this.attributes[k] = String(v); }},
+    getAttribute(k) {{ return this.attributes[k] ?? null; }},
+    append(...nodes) {{
+      for (const n of nodes) {{
+        if (!n) continue;
+        n.parentNode = this;
+        this.children.push(n);
+      }}
+    }},
+    insertBefore(n, ref) {{
+      n.parentNode = this;
+      const idx = this.children.indexOf(ref);
+      if (idx >= 0) this.children.splice(idx, 0, n);
+      else this.children.push(n);
+    }},
+    remove() {{
+      if (this.parentNode) {{
+        const i = this.parentNode.children.indexOf(this);
+        if (i >= 0) this.parentNode.children.splice(i, 1);
+        this.parentNode = null;
+      }}
+    }},
+    classList: {{
+      _s: new Set(),
+      add(...xs) {{ xs.forEach((x) => this._s.add(x)); }},
+      remove(...xs) {{ xs.forEach((x) => this._s.delete(x)); }},
+      toggle(x, on) {{ if (on === undefined) {{ if (this._s.has(x)) this._s.delete(x); else this._s.add(x); }} else if (on) this._s.add(x); else this._s.delete(x); }},
+      contains(x) {{ return this._s.has(x); }},
+    }},
+    addEventListener() {{}},
+    insertAdjacentHTML() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+  Object.defineProperty(el, "textContent", {{
+    get() {{ return this._tc || ""; }},
+    set(v) {{ this._tc = String(v); if (!v) this.children = []; }},
+  }});
+  return el;
+}}
+
+globalThis.document = {{
+  hidden: false,
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (t) => ({{ textContent: t }}),
+}};
+
+let computerOpen = false;
+let mountCount = 0;
+let destroyCount = 0;
+const logEl = makeEl("div", "log");
+const act = createActivity({{
+  logEl,
+  isComputerOpen: () => computerOpen,
+  mountInlineComputer: () => {{ mountCount += 1; }},
+  destroyInlineComputer: () => {{ destroyCount += 1; }},
+  apiFetch: async () => ({{ ok: true, json: async () => ({{ trees: [] }}) }}),
+}});
+
+act.ensureActiveTree({{ turnId: "t1", label: "Opening…" }});
+act.onToolStart("browser_navigate", {{ url: "https://example.com" }}, "Looking at a webpage…");
+assert.equal(mountCount, 1);
+
+// User opens full Computer view -> inline stream hides, but activity remembers computer was used
+computerOpen = true;
+act.hideInlineComputer();
+assert.equal(destroyCount, 1);
+
+// User closes full Computer view while turn is still running -> inline stream comes back
+computerOpen = false;
+act.resumeInlineComputer();
+assert.equal(mountCount, 2);
+
+// Turn finishes -> inline stream tears down and does NOT come back
+act.finalizeActiveForBubble({{ expectReply: true, matchText: "Done." }});
+assert.equal(destroyCount, 2);
+act.resumeInlineComputer();
+assert.equal(mountCount, 2);
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
 
 
 if __name__ == "__main__":

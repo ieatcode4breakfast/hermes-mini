@@ -68,7 +68,7 @@ let AGENT = "Hermes";
 
 function readableError(error) {
   const message = String((error && error.message) || error || "");
-  if (isDisplayUnavailable(error)) return `${AGENT}'s Computer isn't available on this Hermes version.`;
+  if (isDisplayUnavailable(error)) return "Remote Computer isn't available on this Hermes version.";
   if (/not connected|connection lost|timed out|offline|websocket/i.test(message)) {
     return "Couldn't reach Hermes. Check the connection and try again.";
   }
@@ -79,7 +79,7 @@ function readableError(error) {
   if (/human holds|viewer_mismatch|another viewer/i.test(message)) {
     return "Another viewer has control. Tap again to take over.";
   }
-  return message || `Something went wrong with ${AGENT}'s Computer.`;
+  return message || "Something went wrong with Remote Computer.";
 }
 
 function keysymForChar(char) {
@@ -477,7 +477,7 @@ export function createBotScreen(deps) {
     const stopped = phase === "stopped" || !!(status && status.running === false);
     leaseBadge.hidden = stopped;
 
-    leaseBadge.textContent = hold ? "You're in control" : other ? "Another viewer in control" : `${AGENT}'s in control`;
+    leaseBadge.textContent = hold ? "You're in control" : other ? "Another viewer in control" : `${AGENT} is in control`;
     leaseBadge.dataset.owner = hold ? "you" : other ? "other" : "agent";
 
     // No Take Over button: input itself takes over. Hand Back shows only while you hold control,
@@ -1318,6 +1318,7 @@ export function createBotScreen(deps) {
     // instead of snapping to full width first.
     if (docked()) shell.classList.add("bs-leaving-docked");
     const out = slide(false);
+    deps.onClose?.();
     if (out) {
       slideAnim = out;
       out.onfinish = () => {

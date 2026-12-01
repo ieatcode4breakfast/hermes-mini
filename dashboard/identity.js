@@ -152,8 +152,8 @@ function applyIdentityToPage() {
   if (input) input.placeholder = `Message ${name}`;
   const screenBtn = $("screenBtn");
   if (screenBtn) {
-    screenBtn.setAttribute("aria-label", `${name}'s Computer`);
-    screenBtn.title = `${name}'s Computer`;
+    screenBtn.setAttribute("aria-label", "Remote Computer");
+    screenBtn.title = "Remote Computer";
   }
   const restartBtn = $("restartBtn");
   if (restartBtn) {

@@ -318,12 +318,157 @@ class RegistrationTest(HookTestCase):
 
         self.hooks.register(Ctx())
         for hook in ("pre_tool_call", "pre_approval_request", "on_human_input_request",
-                     "post_llm_call", "pre_llm_call"):
+                     "post_llm_call", "pre_llm_call", "transform_tool_result"):
             self.assertIn(hook, calls)
-        self.assertNotIn("transform_tool_result", calls)
         self.assertIn("aux:hermes_mini_narration", calls)
         self.assertIn("platform", calls)
 
+
+
+class TransformToolResultComputerWatchTest(HookTestCase):
+    """_transform_tool_result injects the active-tab reminder once per turn for app chats when desktop is up."""
+
+    def _fake_desktop(self, env):
+        tools_pkg = types.ModuleType("tools")
+        bd_pkg = types.ModuleType("tools.bot_desktop")
+        rt_mod = types.ModuleType("tools.bot_desktop.runtime")
+        rt_mod.published_env = lambda: env
+        tools_pkg.bot_desktop = bd_pkg
+        bd_pkg.runtime = rt_mod
+        modules = {
+            "tools": tools_pkg,
+            "tools.bot_desktop": bd_pkg,
+            "tools.bot_desktop.runtime": rt_mod,
+        }
+        sentinel = object()
+        saved = {name: sys.modules.get(name, sentinel) for name in modules}
+        for name, mod in modules.items():
+            sys.modules[name] = mod
+
+        def restore():
+            for name, old_mod in saved.items():
+                if old_mod is sentinel:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = old_mod
+
+        self.addCleanup(restore)
+
+    def test_app_chat_scoping_and_tool_detection(self):
+        self.add_session("app1", title="App", source="tui")
+        self.chats.add("app1")
+        self.add_session("disc1", title="Discord", source="discord")
+        self._fake_desktop({"DISPLAY": ":99"})
+
+        # Non-app chat is untouched
+        self.assertIsNone(self.hooks._transform_tool_result(
+            tool_name="browser_navigate", session_id="disc1", turn_id="t1", result="ok",
+        ))
+        # Non-computer tool in app chat is untouched
+        self.assertIsNone(self.hooks._transform_tool_result(
+            tool_name="read_file", session_id="app1", turn_id="t1", result="contents",
+        ))
+        self.assertIsNone(self.hooks._transform_tool_result(
+            tool_name="terminal", args={"command": "ls -la"}, session_id="app1", turn_id="t1", result="files",
+        ))
+
+        # Native browser_* and computer_use / computer match
+        res1 = self.hooks._transform_tool_result(
+            tool_name="browser_navigate", session_id="app1", turn_id="t1", result="Navigated",
+        )
+        self.assertIn("Navigated\n\n[Hermes Mini:", res1)
+        self.assertIn("focused in the foreground", res1)
+
+        # Terminal-driven desktop tools match on a new turn
+        for idx, cmd in enumerate([
+            "vpc click 10 20",
+            "xdotool key Return",
+            "agent-browser open https://example.com",
+            "cua-driver screenshot",
+            "python3 -m bot_desktop",
+            "DISPLAY=:99 chromium",
+        ], start=2):
+            res = self.hooks._transform_tool_result(
+                tool_name="terminal", args={"command": cmd},
+                session_id="app1", turn_id=f"t{idx}", result="done",
+            )
+            self.assertIsNotNone(res, cmd)
+            self.assertIn("[Hermes Mini:", res)
+
+    def test_dedupes_once_per_turn_and_preserves_json_output(self):
+        import json as _json
+        self.add_session("app2", title="App 2", source="tui")
+        self.chats.add("app2")
+        self._fake_desktop({"DISPLAY": ":99"})
+
+        payload = _json.dumps({"output": "clicked ok", "exit_code": 0})
+        first = self.hooks._transform_tool_result(
+            tool_name="computer_use", session_id="app2", turn_id="turn-a", result=payload,
+        )
+        parsed = _json.loads(first)
+        self.assertEqual(parsed["exit_code"], 0)
+        self.assertTrue(parsed["output"].startswith("clicked ok\n\n[Hermes Mini:"))
+
+        # Second computer tool in the same turn is a no-op
+        second = self.hooks._transform_tool_result(
+            tool_name="browser_click", session_id="app2", turn_id="turn-a", result="clicked",
+        )
+        self.assertIsNone(second)
+
+        # Next turn gets the reminder again
+        third = self.hooks._transform_tool_result(
+            tool_name="browser_click", session_id="app2", turn_id="turn-b", result="clicked",
+        )
+        self.assertIn("[Hermes Mini:", third)
+
+    def test_desktop_stopped_non_string_and_fail_open(self):
+        self.add_session("app3", title="App 3", source="tui")
+        self.chats.add("app3")
+
+        # Desktop not running -> no-op
+        self._fake_desktop({})
+        self.assertIsNone(self.hooks._transform_tool_result(
+            tool_name="computer_use", session_id="app3", turn_id="t1", result="ok",
+        ))
+
+        # Non-string result -> no-op even when desktop is running
+        self._fake_desktop({"DISPLAY": ":99"})
+        self.assertIsNone(self.hooks._transform_tool_result(
+            tool_name="computer_use", session_id="app3", turn_id="t1", result={"raw": 1},
+        ))
+        self.assertIsNone(self.hooks._transform_tool_result(
+            tool_name="computer_use", session_id="app3", turn_id="t1", result=None,
+        ))
+
+        # Exception in desktop probe -> fail-open (returns None, does not raise)
+        sys.modules["tools.bot_desktop.runtime"].published_env = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        self.assertIsNone(self.hooks._transform_tool_result(
+            tool_name="computer_use", session_id="app3", turn_id="t2", result="ok",
+        ))
+
+    def test_preserves_json_without_output_key(self):
+        import json as _json
+        self.add_session("app4", title="App 4", source="tui")
+        self.chats.add("app4")
+        self._fake_desktop({"DISPLAY": ":99"})
+
+        # JSON object with message field appends to message and stays valid JSON
+        msg_payload = _json.dumps({"ok": True, "message": "waited"})
+        res_msg = self.hooks._transform_tool_result(
+            tool_name="computer_use", session_id="app4", turn_id="tm1", result=msg_payload,
+        )
+        parsed_msg = _json.loads(res_msg)
+        self.assertIs(parsed_msg["ok"], True)
+        self.assertTrue(parsed_msg["message"].startswith("waited\n\n[Hermes Mini:"))
+
+        # JSON object with neither output nor message adds display_reminder and stays valid JSON
+        bare_payload = _json.dumps({"mode": "vision", "width": 1440, "height": 900})
+        res_bare = self.hooks._transform_tool_result(
+            tool_name="computer_use", session_id="app4", turn_id="tm2", result=bare_payload,
+        )
+        parsed_bare = _json.loads(res_bare)
+        self.assertEqual(parsed_bare["width"], 1440)
+        self.assertIn("[Hermes Mini:", parsed_bare["display_reminder"])
 
 if __name__ == "__main__":
     unittest.main()
