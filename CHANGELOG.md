@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] — 2026-12-02
+
+### Added
+
+- Borderless inline live **Remote Computer** preview inside the active activity card whenever the agent uses desktop or browser tools while the desktop is running: watch-only (`viewOnly`, never touching the control lease), tap anywhere to open the full Remote Computer viewer, automatically pauses while the full viewer is open and resumes when it closes while the turn is still running, and tears down cleanly when the turn finishes or the chat changes (`dashboard/computer/inline-stream.js`, `dashboard/activity.js`, `dashboard/app.js`, `dashboard/style.css`, `dashboard/sw.js`).
+- One-per-turn live-watch reminder hook (`transform_tool_result` in `__init__.py` and `plugin.yaml`) when an app chat uses desktop or browser tools while the desktop is running, reminding the agent to keep its active browser tab focused in the foreground while keeping structured JSON tool results valid.
+
+### Changed
+
+- Unified the viewer title, toolbar labels, tooltips, and error messages to **Remote Computer** and updated the agent-control badge copy to `<Name> is in control`.
+
 ## [0.4.1] — 2026-12-01
 
 ### Added
