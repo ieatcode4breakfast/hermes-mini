@@ -706,7 +706,11 @@ function expandMerged(messages) {
   if (!mergedParts.size) return messages;
   const out = [];
   for (const message of messages) {
-    const parts = message.role === "user" && !message.display_kind ? mergedParts.get(message.id) : null;
+    // Hermes's /messages projection marks merged [System:…] user rows as display_kind "hidden";
+    // still expand them when the server returned their unfolded originals.
+    const parts = message.role === "user" && (!message.display_kind || message.display_kind === "hidden")
+      ? mergedParts.get(message.id)
+      : null;
     if (!parts) {
       out.push(message);
       continue;
@@ -720,6 +724,7 @@ function expandMerged(messages) {
 }
 
 function chatEntries(messages, { notices = false } = {}) {
+  const LEADING_SYSTEM_NOTICE = /^(?:\[System:[^\n]*\]\s*\n\s*\n+)+/;
   const entries = [];
   const expanded = expandMerged(messages);
   let seenAssistantInTurn = false;
@@ -732,10 +737,17 @@ function chatEntries(messages, { notices = false } = {}) {
     }
     if (message.role !== "user" && message.role !== "assistant") continue;
     const kind = message.display_kind || "";
-    if (kind === "hidden" || kind === "model_switch" || modelOnly(message)) continue;
+    if (kind === "model_switch" || modelOnly(message)) continue;
+    if (kind === "hidden") {
+      // Fallback if a merged [System:…]\n\n<user message> row arrived without unfolded originals.
+      const rescued = message.role === "user"
+        ? messageText(message).trimStart().replace(LEADING_SYSTEM_NOTICE, "").trimStart()
+        : "";
+      if (!rescued || rescued.startsWith("[System:")) continue;
+    }
     // Hermes' injected system notices (background task finished, etc.) are not shown at all.
     if (message.role === "user" && (NOTICE_KINDS.has(kind) || HIDDEN_NOTICE_KINDS.has(kind))) continue;
-    const raw = typeof message.display_content === "string" ? message.display_content.trim() : messageText(message);
+    let raw = typeof message.display_content === "string" ? message.display_content.trim() : messageText(message);
     if (kind === "failed_turn") {
       // Hermes closing a failed turn, not the agent speaking: a small muted line.
       if (notices && raw) entries.push({ message, text: failureText(raw), images: [], files: [], kind: "fail" });
@@ -749,15 +761,20 @@ function chatEntries(messages, { notices = false } = {}) {
       continue;
     }
     if (message.role === "user" && LEGACY_HEARTBEAT.test(raw)) continue;
-    // tui_gateway/session_history.py _is_display_hidden_marker: a user row that opens with "[System:" is a gateway
-    // notice stored as a user turn (older ones carry no display_kind), never the person's own words.
-    if (message.role === "user" && (messageText(message).trimStart().startsWith("[System:") ||
-      raw.trimStart().startsWith("[System:"))) continue;
+    // tui_gateway/session_history.py _is_display_hidden_marker: a standalone "[System:" user row is a gateway
+    // notice, never the person's own words. If Hermes folded a real user message after a leading "[System:…]\n\n"
+    // block, strip only the leading notice and keep the person's text.
+    let cleanUserSource = messageText(message);
+    if (message.role === "user") {
+      cleanUserSource = cleanUserSource.trimStart().replace(LEADING_SYSTEM_NOTICE, "").trimStart();
+      raw = raw.trimStart().replace(LEADING_SYSTEM_NOTICE, "").trimStart();
+      if (!raw || raw.startsWith("[System:") || cleanUserSource.startsWith("[System:")) continue;
+    }
     const images = [];
     const files = [];
     // A message sent with skills is stored as the expanded skill text (Hermes describe_skill_invocation): only the
     // skills and the person's own words are shown.
-    const skill = message.role === "user" ? describeSkillInvocation(messageText(message)) : null;
+    const skill = message.role === "user" ? describeSkillInvocation(cleanUserSource) : null;
     let text = message.role === "assistant" ? displayText(raw) : skill ? skill.text : raw;
     if (message.role === "user") {
       text = text.replace(ATTACHED_CONTEXT_TAIL, "").replace(CONTEXT_WARNINGS_TAIL, "").replace(DISCORD_TRIGGERING_NOTE, "$1");

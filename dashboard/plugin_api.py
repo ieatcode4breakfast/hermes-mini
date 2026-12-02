@@ -1045,8 +1045,17 @@ def _merged_job_ids(conn: sqlite3.Connection, session_ids: list[str]) -> list[in
     return sorted(ids)
 
 
+def _is_hidden_notice_part(display_kind: Any, content: Any) -> bool:
+    """True when a merged user constituent is an internal notice (model switch, [System:…], etc.)."""
+    kind = str(display_kind or "").strip().lower()
+    if kind in USER_SKIP_KINDS_SET:
+        return True
+    return isinstance(content, str) and content.lstrip().startswith("[System:")
+
+
 def _merged_job_parts(conn: sqlite3.Connection, session_id: str) -> dict[str, list[dict[str, Any]]]:
-    """Folded rows in one chat that swallowed a job result, as their originals (app.js expandMerged).
+    """Folded rows in one chat that swallowed a job result or hidden system notice, as their originals
+    (app.js expandMerged).
 
     A job part keeps its original id (the one its notification and Inbox entry name); every other part keeps the
     folded row's id, the one Hermes addresses that turn by. A row whose originals are not all found is left alone.
@@ -1070,7 +1079,10 @@ def _merged_job_parts(conn: sqlite3.Connection, session_id: str) -> dict[str, li
                 "content": content,
                 "timestamp": row["timestamp"],
             })
-        if parts and any(part["display_kind"] == "job_delivery" for part in parts):
+        if parts and any(
+            part["display_kind"] == "job_delivery" or _is_hidden_notice_part(part["display_kind"], part["content"])
+            for part in parts
+        ):
             out[str(survivor["id"])] = parts
     return out
 
@@ -2898,7 +2910,7 @@ def _is_turn_starting_user_row(row: sqlite3.Row, visible_text: str) -> bool:
     kind = (row["display_kind"] or "").strip().lower()
     if kind in USER_SKIP_KINDS_SET or kind in {"steer", "job_delivery"}:
         return False
-    raw = str(row["content"] or "").strip()
+    raw = LEADING_SYSTEM_NOTICE_RE.sub("", str(row["content"] or "").lstrip()).strip()
     for text in (visible_text, raw):
         if LEGACY_HEARTBEAT_RE.match(text) or STEER_WRAP_RE.search(text) or text.startswith("[System:"):
             return False
@@ -3301,6 +3313,7 @@ USER_SKIP_KINDS = (
 USER_SKIP_KINDS_SET = frozenset(USER_SKIP_KINDS)
 USER_SKIP_KINDS_SQL = ", ".join(f"'{kind}'" for kind in USER_SKIP_KINDS)
 LEGACY_HEARTBEAT_RE = re.compile(r"^\[Background process \S+ heartbeat #\d+ ")
+LEADING_SYSTEM_NOTICE_RE = re.compile(r"^(?:\[System:[^\n]*\]\s*\n\s*\n+)+")
 STEER_WRAP_RE = re.compile(
     r"\[OUT-OF-BAND USER MESSAGE\b[^\]]*\]\s*([\s\S]*?)\s*\[/OUT-OF-BAND USER MESSAGE\]"
 )
@@ -3359,11 +3372,11 @@ def _describe_skill_invocation(content: str) -> tuple[list[str], str] | None:
 
 def _search_user_text(raw: str) -> str:
     """The text a user-role row draws in a user bubble, or '' when app.js chatEntries skips it."""
-    stripped = raw.lstrip()
+    stripped = LEADING_SYSTEM_NOTICE_RE.sub("", raw.lstrip()).lstrip()
     if not stripped or stripped.startswith("[System:") or LEGACY_HEARTBEAT_RE.match(stripped):
         return ""
-    skill = _describe_skill_invocation(raw)
-    text = skill[1] if skill else raw
+    skill = _describe_skill_invocation(stripped)
+    text = skill[1] if skill else stripped
     text = ATTACHED_CONTEXT_TAIL_RE.sub("", text)
     text = CONTEXT_WARNINGS_TAIL_RE.sub("", text)
     text = DISCORD_TRIGGERING_NOTE_RE.sub(r"\1", text)
@@ -3400,7 +3413,10 @@ def _unfold_survivor_user_text(conn: sqlite3.Connection, row: sqlite3.Row) -> st
     originals = _constituent_rows(conn, str(row["session_id"]), uids, int(row["id"]))
     if len(originals) != len(set(uids)):
         return None
-    if not any(orig["display_kind"] == "job_delivery" for orig in originals.values()):
+    if not any(
+        orig["display_kind"] == "job_delivery" or _is_hidden_notice_part(orig["display_kind"], orig["content"])
+        for orig in originals.values()
+    ):
         return None
     user_parts: list[str] = []
     for item_uid in dict.fromkeys(uids):
@@ -3408,7 +3424,7 @@ def _unfold_survivor_user_text(conn: sqlite3.Connection, row: sqlite3.Row) -> st
         content = orig["content"]
         if not isinstance(content, str) or content.startswith("\x00"):
             return None
-        if orig["display_kind"] != "job_delivery":
+        if orig["display_kind"] != "job_delivery" and not _is_hidden_notice_part(orig["display_kind"], content):
             user_parts.append(content)
     return _unwrap_compaction_summary("\n".join(user_parts))
 
