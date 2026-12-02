@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.3] — 2026-12-02
+
+### Fixed
+
+- Profile name updates now apply immediately everywhere without a page reload: browser tab title (closing the Edit Profile history step before updating `document.title`), Remote Computer control badge and status screens (`<Name> is in control`), sidebar main-chat title (instant redraw), Inbox empty state, and empty-chat header centering (`dashboard/identity-edit.js`, `dashboard/computer/screen.js`, `dashboard/drawer.js`, `dashboard/inbox.js`, `dashboard/app.js`).
+- Suppressed Hermes core's internal `Operation interrupted…` cancellation placeholders across live chat, history, Inbox, Search, and push previews (`message_policy.py`, `dashboard/message-policy.js`, `dashboard/app.js`).
+- Faster deep-link jumps from Inbox, Search, Bookmarks, and notifications (`dashboard/app.js`): jumps instantly with zero reloads when an exact message ID is already on screen in the current chat, and eliminates the duplicate history reload when switching chats or reconnecting.
+
 ## [0.4.2] — 2026-12-02
 
 ### Added
