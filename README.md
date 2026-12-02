@@ -303,8 +303,10 @@ there is no reply to show.
   per-chat mute. A notification stays until it is tapped or swiped away.
 - **Scheduled job results**: Hermes cron output can be posted into the main chat or a chosen side
   chat, with a push.
-- **Computer** (optional): a phone-friendly live view of your agent's desktop, with take-over,
-  hand-back, a trackpad and clipboard, gated by Hermes' own display tickets and control lease.
+- **Remote Computer** (optional): a phone-friendly live view of your agent's desktop, with take-over,
+  hand-back, a trackpad and clipboard, gated by Hermes' own display tickets and control lease. While
+  the agent is actively using desktop or browser tools, a compact borderless watch-only preview also
+  appears inline inside the active activity card—tap it to open the full viewer.
 
 ## Optional features and how they degrade
 
@@ -453,10 +455,13 @@ use the chat's id.
 ## Computer view
 
 The viewer is built into this plugin (`dashboard/computer/`), including its noVNC runtime under
-`dashboard/computer/vendor/novnc/`. It loads only when you first tap the computer button; the app
+`dashboard/computer/vendor/novnc/`. It loads only when you first tap the Remote Computer button
+(or when the inline watch-only preview mounts during a computer or browser tool turn); the app
 shell and its service worker install without it. The viewer uses Hermes' own `/api/display/ws`
 (display tickets and control leases) and the plugin's `/api/plugins/hermes-mini/computer/clipboard`
-routes, which are limited to the person currently holding control.
+routes, which are limited to the person currently holding control. While the desktop is running and
+an app chat uses desktop or browser tools, a once-per-turn hook reminds the agent to keep its active
+browser tab focused in the foreground.
 
 Hermes Mini does not install desktop packages or run a desktop in the background. If Bot Desktop is
 not set up, the button is hidden; when it is, **Start Screen** asks Hermes to start one.

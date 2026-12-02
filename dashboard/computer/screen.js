@@ -151,7 +151,7 @@ export function createBotScreen(deps) {
   const shell = $("botScreen");
   if (!shell) {
     const noop = () => undefined;
-    return { open: noop, close: () => Promise.resolve(), isOpen: () => false, onDisplayEvent: noop, onRpcReady: noop, onRpcDisconnected: noop };
+    return { open: noop, close: () => Promise.resolve(), isOpen: () => false, setAgentName: noop, onDisplayEvent: noop, onRpcReady: noop, onRpcDisconnected: noop };
   }
 
   const app = document.querySelector(".app");
@@ -1925,12 +1925,21 @@ export function createBotScreen(deps) {
     });
   }
 
+  function setAgentName(name) {
+    AGENT = String(name || "Hermes").trim() || "Hermes";
+    if (openFlag) renderChrome();
+    else if (leaseBadge && leaseBadge.dataset.owner === "agent") {
+      leaseBadge.textContent = `${AGENT} is in control`;
+    }
+  }
+
   syncBackButton();
 
   return {
     open: openScreen,
     close: closeScreen,
     isOpen: () => openFlag,
+    setAgentName,
     dockedChanged,
     onDisplayEvent,
     onRpcReady,

@@ -182,9 +182,12 @@ export function createIdentityEditor({ rpc, identityApi, api, showToast }) {
       }
       if (name !== startName) patch.title = name;
       if (Object.keys(patch).length) await writeBots(profile, patch);
-      await identityApi.loadStatus();
       busy = false;
       closeEditor();
+      // Let history.back() finish before loadStatus() updates document.title; otherwise Chrome
+      // records the new title on the popped dialog entry and leaves the tab showing the old one.
+      if (backPending) await backPending;
+      await identityApi.loadStatus();
       if (header) {
         header.classList.remove("just-saved");
         void header.offsetWidth; // restart the pop

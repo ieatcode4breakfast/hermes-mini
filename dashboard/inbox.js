@@ -105,7 +105,7 @@ export function createInbox({ api, formatTime, openMessage, isPhone }) {
   const emptyEl = $("inboxEmpty");
   // The empty state names this install's agent ("No messages from Hermes yet" when no name is set),
   // like the rest of the app's text.
-  const agentName = document.querySelector('meta[name="agent-name"]')?.content || "Hermes";
+  let agentName = document.querySelector('meta[name="agent-name"]')?.content || "Hermes";
   emptyEl.textContent = `No messages from ${agentName} yet`;
   // All | Unread tabs. Unread asks the server for unread rows only (?unread=1), so it pages the
   // same way All does. Marking a row read on the Unread tab removes it immediately and rolls back on error.
@@ -741,6 +741,11 @@ export function createInbox({ api, formatTime, openMessage, isPhone }) {
     if (open) void loadHead();
   });
 
+  function setAgentName(name) {
+    agentName = String(name || "").trim() || "Hermes";
+    if (emptyEl && !emptyEl.hidden) emptyEl.textContent = emptyText();
+  }
+
   return {
     open: openPanel,
     close: closePanel,
@@ -750,6 +755,7 @@ export function createInbox({ api, formatTime, openMessage, isPhone }) {
     markReadByHand,
     readState,
     messageComplete,
+    setAgentName,
     isOpen: () => open,
   };
 }

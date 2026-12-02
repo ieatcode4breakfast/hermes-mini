@@ -1616,6 +1616,7 @@ export function createDrawer(deps) {
     const next = String(label || "").trim() || "Hermes";
     if (next === homeLabel) return;
     homeLabel = next;
+    if (st.rows.length || st.home) render({ keepScroll: true });
     void refresh();
   }
 

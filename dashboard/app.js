@@ -2165,8 +2165,20 @@ async function openTarget(id, target) {
   }
   const run = ++deeplinkRun;
   pendingTarget = target;
+  // Fast path: exact durable message ID already rendered on screen in the current chat,
+  // with no in-progress turn that could hide a stale backgrounded socket.
+  if (state.viewedId === id && !state.switching && !state.turn && target.messageId !== null) {
+    const existing = chatRows().find((row) => Number(row.hermesMiniMsg.rowId) === target.messageId);
+    if (existing) {
+      pendingTarget = null;
+      await revealRow(existing);
+      return true;
+    }
+  }
   showJumpNotice();
   try {
+    const alreadyInChat = state.viewedId === id;
+    const epochBefore = state.connectionEpoch;
     await ensureLiveSocket();
     if (run !== deeplinkRun) return false;
     await openPushedSession(id);
@@ -2180,10 +2192,9 @@ async function openTarget(id, target) {
     }
     let row = null;
     if (state.viewedId === id) {
-      if (!state.turn) {
-        // A reply that just finished is still a live row with no durable id, and the history page
-        // loaded before it existed does not have it. Rebuild the page from history so the target is
-        // found by its stored row id (Inbox) or stored text (notification).
+      if (alreadyInChat && !state.turn && state.connectionEpoch === epochBefore) {
+        // Already in this chat and neither a chat switch nor a reconnect reloaded history:
+        // rebuild once before matching so new replies (or job deliveries) are present.
         try {
           await loadHistory();
         } catch {
@@ -5162,7 +5173,8 @@ function onEvent(event) {
     case "message.complete": {
       const buffered = (state.bufferedText || "").trim();
       state.bufferedText = "";
-      const text = (typeof payload.text === "string" && payload.text.trim()) ? payload.text : (buffered || null);
+      const rawText = (typeof payload.text === "string" && payload.text.trim()) ? payload.text : (buffered || null);
+      const text = rawText && displayText(rawText) ? rawText : null;
       if (state.hiddenTurn || (text && isSilenceMarker(text))) {
         // A hidden turn, or "NO_REPLY" and friends (the agent chose not to answer, usually a background-task
         // check-in): show nothing.
@@ -7792,6 +7804,7 @@ const botScreen = {
     return ensureBotScreen().then((screen) => screen.open());
   },
   close: () => (botScreen.ready ? botScreen.ready.close() : Promise.resolve()),
+  setAgentName: (name) => botScreen.ready?.setAgentName?.(name),
   dockedChanged: (docked) => botScreen.ready?.dockedChanged(docked),
   onDisplayEvent: (type, payload) => botScreen.ready?.onDisplayEvent(type, payload),
   onRpcReady: () => botScreen.ready?.onRpcReady(),
@@ -8760,7 +8773,10 @@ autosize();
       if (meta) meta.content = homeLabel || AGENT;
       applyAgentBranding();
       updateCaption();
+      refreshEmptyLayout();
       if (drawerApi && typeof drawerApi.setHomeLabel === "function") drawerApi.setHomeLabel(homeLabel || AGENT);
+      botScreen.setAgentName(AGENT);
+      if (typeof inbox !== "undefined" && typeof inbox.setAgentName === "function") inbox.setAgentName(AGENT);
     },
   });
   const bootIdentity = identityApi.boot().then(() => {

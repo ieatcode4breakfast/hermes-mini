@@ -1,6 +1,7 @@
 // Presentation only. Python parity fixtures cover bridge and push previews too.
 const NOTICE = /^\W{0,4}(?:Hermes is (?:shutting down|restarting)\b|Restarting gateway\b|Gateway (?:online|restarted)\b|Hermes gateway (?:is back online|restarted)\b|First-time tip\s*[—-])/i;
 const INTRO = /^I'm Hermes, your assistant here [—-] I can find things, run tasks, and keep track of work for you\. Typing \/help shows the commands you can use\.$/;
+const INTERRUPT = /^Operation interrupted(?:\.|:\s+[^\n]+|\s+during\s+[^\n]+)$/;
 const FAILURE = /^(?:The model provider (?:rejected|reports|is rate-limiting|is overloaded|had an internal error|did not answer|does not know|refused|returned an error)|The connection to (?:the model provider |[^\n]{1,80}? kept dropping while the model was writing)|The conversation is too long |This conversation \(including attachments\)|This conversation is too long |The request (?:was too large|failed)|Your custom model endpoint |The local model server |A firewall\/CDN |Hermes (?:hit an internal error|could not start the assistant|couldn't shrink)|Could not reopen that session|Session storage (?:is unavailable|could not be written)|The disk is full|History changed during this turn|I ran out of steps for this turn|[^\n]{1,100} didn't produce a reply this time)/;
 
 export function failureText(text) {
@@ -28,6 +29,7 @@ export function turnFailureText(error) {
 
 export function displayText(text, { notice = false, streaming = false } = {}) {
   const value = String(text || "").trim();
+  if (INTERRUPT.test(value)) return "";
   if (notice && NOTICE.test(value)) return "";
   const result = [];
   const parts = value.split(/\n\s*\n/);

@@ -22,6 +22,18 @@ class MessagePolicyTest(DisposableHome):
         self.assertEqual(self.policy.display_text(RESULT + '\n\n' + INTRO), RESULT)
         self.assertEqual(self.policy.display_text(INTRO), '')
 
+    def test_operation_interrupted_placeholders_are_hidden(self):
+        for text in [
+            'Operation interrupted.',
+            'Operation interrupted: waiting for model response (0.9s elapsed).',
+            'Operation interrupted during retry (timeout, attempt 1/3).',
+            'Operation interrupted: retrying API call after error (retry 1/3).',
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(self.policy.display_text(text), '')
+        prose = 'Operation interrupted is a phrase Hermes uses internally when a turn is cancelled.'
+        self.assertEqual(self.policy.display_text(prose), prose)
+
     def test_ordinary_greetings_quotes_code_and_commands_survive(self):
         for text in ["Hi! How can I help?", "I'm Hermes. You asked who I am.",
                      'Use /help in the terminal, as you requested.', '> ' + INTRO,
@@ -73,7 +85,11 @@ class MessagePolicyTest(DisposableHome):
                  '💡 First-time tip — send /verbose.',
                  'The connection to your database fails because the port is closed.',
                  'The connection to the model provider dropped mid-reply. Send /retry.',
-                 'The connection to OpenRouter kept dropping while the model was writing a large action.']
+                 'The connection to OpenRouter kept dropping while the model was writing a large action.',
+                 'Operation interrupted.',
+                 'Operation interrupted: waiting for model response (0.9s elapsed).',
+                 'Operation interrupted during retry (timeout, attempt 1/3).',
+                 'Operation interrupted is a phrase Hermes uses internally when a turn is cancelled.']
         fixtures = [{'text': text, 'notice': notice,
                      'expected': self.policy.display_text(text, notice=notice)}
                     for text in cases for notice in [False, True]]

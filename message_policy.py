@@ -7,6 +7,7 @@ import re
 
 NOTICE = r"^\W{0,4}(?:Hermes is (?:shutting down|restarting)\b|Restarting gateway\b|Gateway (?:online|restarted)\b|Hermes gateway (?:is back online|restarted)\b|First-time tip\s*[—-])"
 INTRO = r"^I'm Hermes, your assistant here [—-] I can find things, run tasks, and keep track of work for you\. Typing /help shows the commands you can use\.$"
+INTERRUPT = r"^Operation interrupted(?:\.|:\s+[^\n]+|\s+during\s+[^\n]+)$"
 FAILURE = r"^(?:The model provider (?:rejected|reports|is rate-limiting|is overloaded|had an internal error|did not answer|does not know|refused|returned an error)|The connection to (?:the model provider |[^\n]{1,80}? kept dropping while the model was writing)|The conversation is too long |This conversation \(including attachments\)|This conversation is too long |The request (?:was too large|failed)|Your custom model endpoint |The local model server |A firewall/CDN |Hermes (?:hit an internal error|could not start the assistant|couldn't shrink)|Could not reopen that session|Session storage (?:is unavailable|could not be written)|The disk is full|History changed during this turn|I ran out of steps for this turn|[^\n]{1,100} didn't produce a reply this time)"
 
 
@@ -31,6 +32,8 @@ def failure_text(text):
 
 def display_text(text, *, notice=False):
     value = str(text or "").strip()
+    if re.fullmatch(INTERRUPT, value):
+        return ""
     if notice and re.search(NOTICE, value, re.I):
         return ""
     # Exact legacy boilerplate only; fenced examples and quoted documentation survive.
