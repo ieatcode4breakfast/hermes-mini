@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.4] — 2026-12-02
+
+### Fixed
+
+- User messages sent right after a model switch or other internal `[System:…]` notice (which Hermes merges into a single `role=user` row) no longer vanish from the chat transcript or Search: `_merged_job_parts` and `_unfold_survivor_user_text` now unfold merged rows containing hidden system notices, `expandMerged` expands merged rows even when Hermes's `/messages` projection tagged them `display_kind: "hidden"`, and `chatEntries` / `_search_user_text` strip only leading `[System:…]` blocks when originals are unavailable (`dashboard/plugin_api.py`, `dashboard/app.js`, `dashboard/sw.js`).
+
 ## [0.4.3] — 2026-12-02
 
 ### Fixed
