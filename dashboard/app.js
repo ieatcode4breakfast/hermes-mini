@@ -748,7 +748,7 @@ function expandMerged(messages) {
     }
     for (const part of parts) {
       out.push({ ...message, id: part.id, content: part.content, display_kind: part.display_kind || null,
-        display_content: undefined, timestamp: part.timestamp ?? message.timestamp });
+        display_content: undefined, _aliasRowIds: undefined, timestamp: part.timestamp ?? message.timestamp });
     }
   }
   return out;
@@ -1428,6 +1428,9 @@ function openDraft(opts = {}) {
   state.subscriptionId = null;
   older.gen += 1;
   older.sid = null;
+  older.seenIds.clear();
+  older.rawRows = [];
+  older.loadedRows = [];
   older.done = true;
   older.busy = false;
   state.viewedTitle = "";
@@ -2091,7 +2094,10 @@ function belongsToView(params) {
 // even though they are stored. The server returns at most 500 rows per page, newest first, and tool rows count toward that, so a
 // busy chat shows only a few bubbles from page one. Older pages load as you scroll to the top.
 const HISTORY_PAGE = 500;
-const older = { sid: null, offset: 0, minId: Infinity, done: true, busy: false, gen: 0 };
+const older = {
+  sid: null, offset: 0, done: true, busy: false, gen: 0,
+  seenIds: new Set(), rawRows: [], loadedRows: [],
+};
 
 function renderHistoryEntries(messages, { isOldestPage = false } = {}) {
   const rawEntries = chatEntries(messages, { notices: true });
@@ -2113,6 +2119,7 @@ function renderHistoryEntries(messages, { isOldestPage = false } = {}) {
     }
     const meta = {
       rowId,
+      aliasRowIds: Array.isArray(message._aliasRowIds) && message._aliasRowIds.length ? message._aliasRowIds : null,
       ts,
       attached: carriesAttachments(message),
       images,
@@ -2125,10 +2132,169 @@ function renderHistoryEntries(messages, { isOldestPage = false } = {}) {
   }, { isOldestPage });
 }
 
-function lowestRowId(messages) {
-  let low = Infinity;
-  for (const m of messages) if (Number.isInteger(m.id) && m.id < low) low = m.id;
-  return low;
+function isArchivedHistoryRow(message) {
+  return message.active === 0 || message.active === false || message.compacted === 1 || message.compacted === true;
+}
+
+function isActiveHistoryRow(message) {
+  return message.active === 1 || message.active === true || (message.active == null && !message.compacted);
+}
+
+function parseAbsorbedUids(raw) {
+  if (Array.isArray(raw)) return raw.filter((u) => typeof u === "string" && u);
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.filter((u) => typeof u === "string" && u);
+    } catch {
+      /* malformed metadata */
+    }
+  }
+  return [];
+}
+
+// Deduplicates archived rows superseded by active/absorbed copies (e.g. after editing a chat in Hermes Dashboard)
+// and restores chronological placement for rows whose re-inserted display_order jumped ahead of later messages,
+// while keeping normal server order (including sub-second steer/assistant jitter and untimestamped rows) intact.
+function normalizeHistoryRows(rawRows) {
+  const seenIds = new Set();
+  const candidates = [];
+  for (const m of rawRows || []) {
+    if (!m || typeof m !== "object") continue;
+    if (Number.isInteger(m.id)) {
+      if (seenIds.has(m.id)) continue;
+      seenIds.add(m.id);
+    }
+    candidates.push(m);
+  }
+  if (!candidates.length) return [];
+
+  const activeUids = new Set();
+  const absorbedUids = new Set();
+  const bestByUid = new Map();
+  for (let i = 0; i < candidates.length; i += 1) {
+    const m = candidates[i];
+    const uid = typeof m.message_uid === "string" && m.message_uid ? m.message_uid : null;
+    if (!uid) continue;
+    if (isActiveHistoryRow(m)) activeUids.add(uid);
+    const prev = bestByUid.get(uid);
+    if (!prev) {
+      bestByUid.set(uid, { row: m, index: i });
+      continue;
+    }
+    const prevActive = isActiveHistoryRow(prev.row);
+    const currActive = isActiveHistoryRow(m);
+    const prevId = Number.isInteger(prev.row.id) ? prev.row.id : -1;
+    const currId = Number.isInteger(m.id) ? m.id : -1;
+    if ((currActive && !prevActive) || (currActive === prevActive && (currId > prevId || (currId === prevId && i > prev.index)))) {
+      bestByUid.set(uid, { row: m, index: i });
+    }
+  }
+
+  const absorbedOwnerByUid = new Map();
+  for (const m of candidates) {
+    const uid = typeof m.message_uid === "string" && m.message_uid ? m.message_uid : null;
+    if (uid && bestByUid.get(uid)?.row !== m) continue;
+    for (const absorbed of parseAbsorbedUids(m.absorbed_message_uids)) {
+      absorbedUids.add(absorbed);
+      if (!absorbedOwnerByUid.has(absorbed) || isActiveHistoryRow(m)) {
+        absorbedOwnerByUid.set(absorbed, m);
+      }
+    }
+  }
+
+  const aliasIdsByRow = new Map();
+  const recordAlias = (owner, suppressed) => {
+    if (!owner || !Number.isInteger(suppressed.id) || suppressed.id === owner.id) return;
+    let ids = aliasIdsByRow.get(owner);
+    if (!ids) {
+      ids = new Set();
+      aliasIdsByRow.set(owner, ids);
+    }
+    ids.add(suppressed.id);
+  };
+
+  const deduped = [];
+  for (const m of candidates) {
+    const uid = typeof m.message_uid === "string" && m.message_uid ? m.message_uid : null;
+    if (uid && bestByUid.get(uid)?.row !== m) {
+      recordAlias(bestByUid.get(uid)?.row, m);
+      continue;
+    }
+    if (uid && isArchivedHistoryRow(m) && (activeUids.has(uid) || absorbedUids.has(uid))) {
+      recordAlias(absorbedOwnerByUid.get(uid) || bestByUid.get(uid)?.row, m);
+      continue;
+    }
+    deduped.push(m);
+  }
+
+  const withAliases = deduped.map((m) => {
+    const ids = aliasIdsByRow.get(m);
+    return ids && ids.size ? { ...m, _aliasRowIds: [...ids] } : m;
+  });
+
+  const ordered = [];
+  const effTs = [];
+  let maxTs = 0;
+  for (const m of withAliases) {
+    const rawTs = Number(m.timestamp);
+    const hasTs = Number.isFinite(rawTs) && rawTs > 0;
+    if (!hasTs || maxTs === 0 || rawTs >= maxTs - 1) {
+      ordered.push(m);
+      effTs.push(hasTs ? rawTs : maxTs);
+      if (hasTs && rawTs > maxTs) maxTs = rawTs;
+      continue;
+    }
+    let pos = ordered.length;
+    while (pos > 0 && effTs[pos - 1] > rawTs) pos -= 1;
+    ordered.splice(pos, 0, m);
+    effTs.splice(pos, 0, rawTs);
+  }
+  return ordered;
+}
+
+function sameNormalizedRow(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.id !== b.id) return false;
+  const aa = a._aliasRowIds || [];
+  const bb = b._aliasRowIds || [];
+  if (aa.length !== bb.length) return false;
+  for (let i = 0; i < aa.length; i += 1) if (aa[i] !== bb[i]) return false;
+  return true;
+}
+
+// Merges a newly fetched older page into the full raw fetched history so cross-page duplicates,
+// absorbed recovery, and out-of-order re-inserted rows are resolved globally.
+function mergeOlderHistoryPage(rawPage, tracker) {
+  const unseen = [];
+  for (const m of rawPage || []) {
+    if (!m || typeof m !== "object") continue;
+    if (Number.isInteger(m.id)) {
+      if (tracker.seenIds.has(m.id)) continue;
+      tracker.seenIds.add(m.id);
+    }
+    unseen.push(m);
+  }
+  if (!unseen.length) return { combined: tracker.loadedRows, prepended: [], reorder: false };
+  const prev = tracker.loadedRows;
+  tracker.rawRows = [...unseen, ...tracker.rawRows];
+  const combined = normalizeHistoryRows(tracker.rawRows);
+  const addedCount = combined.length - prev.length;
+  let purePrepend = addedCount >= 0;
+  if (purePrepend) {
+    for (let i = 0; i < prev.length; i += 1) {
+      if (!sameNormalizedRow(combined[addedCount + i], prev[i])) {
+        purePrepend = false;
+        break;
+      }
+    }
+  }
+  tracker.loadedRows = combined;
+  return {
+    combined,
+    prepended: purePrepend ? combined.slice(0, addedCount) : [],
+    reorder: !purePrepend,
+  };
 }
 
 async function loadHistory(messageCount = null) {
@@ -2146,15 +2312,27 @@ async function loadHistory(messageCount = null) {
     await activityLoad;
   }
   clearLog({ keepDictation: true });
-  const rows = data.messages || [];
-  state.historyRows = rows;
+  const rawRows = data.messages || [];
   older.gen += 1;
   older.sid = state.storedId;
   older.offset = HISTORY_PAGE;
-  older.minId = lowestRowId(rows);
-  older.done = rows.length < HISTORY_PAGE;
+  older.seenIds.clear();
+  older.rawRows = [];
+  for (const m of rawRows) {
+    if (!m || typeof m !== "object") continue;
+    if (Number.isInteger(m.id)) older.seenIds.add(m.id);
+    older.rawRows.push(m);
+  }
+  older.done = rawRows.length < HISTORY_PAGE;
   older.busy = false;
-  renderHistoryEntries(rows, { isOldestPage: rows.length < HISTORY_PAGE });
+  const rows = normalizeHistoryRows(older.rawRows);
+  older.loadedRows = rows;
+  state.historyRows = rows;
+  const historyMarker = els.log.lastChild;
+  renderHistoryEntries(rows, { isOldestPage: rawRows.length < HISTORY_PAGE });
+  for (let node = historyMarker ? historyMarker.nextSibling : els.log.firstChild; node; node = node.nextSibling) {
+    node.hermesMiniHistory = true;
+  }
   // A chat opens at its newest message, so that is the one seen first (Inbox read tracker, the person, 8 Nov 2026). A deep
   // link lands on its own message instead; the visible-row observer marks that one.
   if (!pendingTarget) markInboxNewest();
@@ -2178,7 +2356,7 @@ async function loadHistory(messageCount = null) {
 // Rows at or above the oldest row already shown are skipped, so a reply that arrived meanwhile (which shifts the
 // server's offsets) never duplicates a bubble. Returns true when something was added.
 async function loadOlder() {
-  if (older.done || older.busy || !older.sid || older.sid !== state.storedId) return false;
+  if (older.done || older.busy || state.sending || !older.sid || older.sid !== state.storedId) return false;
   older.busy = true;
   const gen = older.gen;
   try {
@@ -2186,27 +2364,64 @@ async function loadOlder() {
       `/api/sessions/${encodeURIComponent(older.sid)}/messages?limit=${HISTORY_PAGE}&order=latest&include_compacted=true&offset=${older.offset}`,
     );
     if (gen !== older.gen) return false; // the chat changed or reloaded meanwhile
-    const rows = (data.messages || []).filter((m) => !Number.isInteger(m.id) || m.id < older.minId);
+    const rawRows = data.messages || [];
     older.offset += HISTORY_PAGE;
-    const isOldestPage = (data.messages || []).length < HISTORY_PAGE;
-    if (!(data.messages || []).length) {
-      older.done = true;
-      return false;
-    }
-    if (!rows.length) return true; // a page of rows already shown: the next one is older
-    older.minId = Math.min(older.minId, lowestRowId(rows));
+    const isOldestPage = rawRows.length < HISTORY_PAGE;
+    if (isOldestPage) older.done = true;
+    if (!rawRows.length) return false;
+    const { combined, prepended, reorder } = mergeOlderHistoryPage(rawRows, older);
+    if (!reorder && !prepended.length) return !isOldestPage; // a page of rows already shown: keep walking unless at the oldest page
+    state.historyRows = combined;
     const prevHeight = els.log.scrollHeight;
     const prevTop = els.log.scrollTop;
     const marker = els.log.lastChild;
-    renderHistoryEntries(rows, { isOldestPage });
-    // The render appended at the end; move the new nodes to the top, just under the hidden greeting.
-    const added = [];
-    for (let node = marker ? marker.nextSibling : els.log.firstChild; node; node = node.nextSibling) added.push(node);
+    if (!reorder) {
+      renderHistoryEntries(prepended, { isOldestPage });
+      // The render appended at the end; move the new nodes to the top, just under the hidden greeting.
+      const added = [];
+      for (let node = marker ? marker.nextSibling : els.log.firstChild; node; node = node.nextSibling) {
+        node.hermesMiniHistory = true;
+        added.push(node);
+      }
+      const frag = document.createDocumentFragment();
+      for (const node of added) frag.append(node);
+      els.log.insertBefore(frag, emptyState.nextSibling);
+      els.log.scrollTop = prevTop + (els.log.scrollHeight - prevHeight);
+      if (added.length) setEmptyState(false);
+      return true;
+    }
+    // Cross-page reorder or deduplication: rebuild only the history block while preserving live bubbles, cards, and scroll position.
+    const editingRowId = state.editing?.row?.hermesMiniHistory ? state.editing.row.hermesMiniMsg?.rowId : null;
+    const existingHistory = [];
+    const replacedActivityIds = [];
+    for (const node of [...els.log.children]) {
+      if (node.hermesMiniHistory) {
+        existingHistory.push(node);
+        if (node.hermesMiniActivityId) replacedActivityIds.push(node.hermesMiniActivityId);
+      }
+    }
+    activity.forgetRenderedTrees(replacedActivityIds);
+    renderHistoryEntries(combined, { isOldestPage });
+    const rebuilt = [];
+    for (let node = marker ? marker.nextSibling : els.log.firstChild; node; node = node.nextSibling) {
+      node.hermesMiniHistory = true;
+      rebuilt.push(node);
+    }
     const frag = document.createDocumentFragment();
-    for (const node of added) frag.append(node);
+    for (const node of rebuilt) frag.append(node);
     els.log.insertBefore(frag, emptyState.nextSibling);
+    for (const node of existingHistory) node.remove();
+    if (editingRowId && state.editing) {
+      const match = rebuilt.find((node) => node.hermesMiniMsg?.rowId === editingRowId);
+      if (match) {
+        match.classList.add("editing");
+        state.editing.row = match;
+      }
+    }
     els.log.scrollTop = prevTop + (els.log.scrollHeight - prevHeight);
-    if (added.length) setEmptyState(false);
+    if (rebuilt.length) setEmptyState(false);
+    if (!state.readOnly) void refreshInboxMarks();
+    void bookmarks.refreshIds().then(refreshBookmarkMarks);
     return true;
   } catch {
     return false; // a failed page is retried on the next scroll to the top
@@ -2261,7 +2476,8 @@ function targetFrom(value) {
 function findTargetRow(target) {
   const rows = chatRows();
   if (target.messageId !== null) {
-    const found = rows.find((row) => Number(row.hermesMiniMsg.rowId) === target.messageId);
+    const found = rows.find((row) => Number(row.hermesMiniMsg.rowId) === target.messageId
+      || (Array.isArray(row.hermesMiniMsg.aliasRowIds) && row.hermesMiniMsg.aliasRowIds.includes(target.messageId)));
     if (found) return found;
     if (state.turn && state.turn.row) {
       const maxId = rows.reduce((max, r) => Math.max(max, Number(r.hermesMiniMsg?.rowId) || 0), 0);
@@ -2777,6 +2993,7 @@ function messageRecord(role, text, meta, hasAttachments) {
     role,
     text,
     rowId: Number.isInteger(meta.rowId) ? meta.rowId : null,
+    aliasRowIds: Array.isArray(meta.aliasRowIds) && meta.aliasRowIds.length ? meta.aliasRowIds : null,
     ts: meta.ts !== undefined ? meta.ts : nowSec(),
     attached: Boolean(hasAttachments || meta.attached),
     markedUnread: false,
@@ -3278,7 +3495,7 @@ async function resolveRowId(row, attempts = 3, expectedSid = null) {
     }
     try {
       const data = await api(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=500&order=latest&include_compacted=true`);
-      const allRoleStored = chatEntries(data.messages || []).filter((entry) => entry.message.role === meta.role);
+      const allRoleStored = chatEntries(normalizeHistoryRows(data.messages || [])).filter((entry) => entry.message.role === meta.role);
 
       // 1. Direct match by sameText
       const exactMatches = allRoleStored.filter((entry) => sameText(entry.text, meta.text));
@@ -3466,8 +3683,17 @@ async function submitEdit() {
   }
   const rows = chatRows();
   const at = rows.indexOf(row);
-  const after = rows.length - at - 1;
-  const userTurns = rows.slice(at).filter((node) => node.hermesMiniMsg.role === "user").length;
+  const targetKnownId = Number.isInteger(row.hermesMiniMsg?.rowId) ? row.hermesMiniMsg.rowId : null;
+  let after = rows.length - at - 1;
+  let userTurns = rows.slice(at).filter((node) => node.hermesMiniMsg.role === "user").length;
+  if (targetKnownId !== null && Array.isArray(older.rawRows) && older.rawRows.length) {
+    const activeFromTarget = older.rawRows.filter(
+      (m) => isActiveHistoryRow(m) && Number.isInteger(m.id) && m.id >= targetKnownId && (m.role === "user" || m.role === "assistant"),
+    );
+    const activeUserTurns = activeFromTarget.filter((m) => m.role === "user" && m.display_kind !== "steer" && m.display_kind !== "job_delivery").length;
+    if (activeUserTurns > userTurns) userTurns = activeUserTurns;
+    if (activeFromTarget.length - 1 > after) after = activeFromTarget.length - 1;
+  }
   const deep = userTurns > 1;
   const hasEarlierPage = older.sid === state.storedId && !older.done;
   const empty = !hasEarlierPage && !rows.slice(0, at).some((node) => node.hermesMiniMsg.role === "user");
@@ -3485,6 +3711,9 @@ async function submitEdit() {
   const editTs = Number(row.hermesMiniMsg?.ts) || 0;
   const editSubmittedAt = Date.now() / 1000;
   state.sending = true;
+  // Cancel any in-flight older-page load so a cross-page rebuild cannot detach `row` while the edit is submitting.
+  older.gen += 1;
+  older.busy = false;
   let truncatedAtRowId = null;
   try {
     const rowId = await resolveRowId(row);
@@ -3520,6 +3749,19 @@ async function submitEdit() {
   }
   if (editStoredId && truncatedAtRowId !== null) {
     void activity.pruneSessionFrom(editStoredId, { fromRowId: truncatedAtRowId, fromTs: editTs, beforeTs: editSubmittedAt });
+    // Trim rewound active rows from the local page cache so a later scroll-up rebuild cannot resurrect them.
+    if (older.sid === editStoredId) {
+      older.gen = (older.gen || 0) + 1;
+      const keepRow = (m) => !(isActiveHistoryRow(m) && Number.isInteger(m.id) && m.id >= truncatedAtRowId);
+      if (Array.isArray(older.rawRows)) older.rawRows = older.rawRows.filter(keepRow);
+      if (Array.isArray(older.loadedRows)) older.loadedRows = older.loadedRows.filter(keepRow);
+      state.historyRows = (state.historyRows || []).filter(keepRow);
+      if (older.seenIds) {
+        older.seenIds.clear();
+        for (const m of older.rawRows || []) if (Number.isInteger(m.id)) older.seenIds.add(m.id);
+      }
+      if (Array.isArray(older.rawRows)) older.offset = older.rawRows.length;
+    }
   }
   if (state.editing === edit) endEdit();
   if (!row.isConnected || state.liveSid !== sid) return; // the view moved on while the edit was in flight

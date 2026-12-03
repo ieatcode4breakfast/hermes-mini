@@ -322,7 +322,7 @@ class ModelPickerTest(unittest.TestCase):
         self.assertIn("if (event.session_id && event.session_id !== state.liveSid) return;", self.app)
         self.assertIn("modelUi.setInfo(resumed.info, { replace: true });", self.app)
         self.assertIn("...(empty ? { confirm_empty_truncate: true } : {}),", self.app)
-        self.assertIn("older.done = rows.length < HISTORY_PAGE;", self.app)
+        self.assertIn("older.done = rawRows.length < HISTORY_PAGE;", self.app)
         self.assertIn("const hasEarlierPage = older.sid === state.storedId && !older.done;", self.app)
         self.assertIn("if (draftLoad === pending) draftLoad = null;", self.model)
         self.assertIn("if (loading === pending) {", self.model)
@@ -3591,6 +3591,89 @@ class CanonicalLocalSourceRegressionTest(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
 
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_history_dedupe_chronological_sort_and_seen_ids_pagination(self):
+        app_src = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        # Extract pure history normalization helpers and execute them directly in Node.
+        start = app_src.index("function isArchivedHistoryRow(")
+        end = app_src.index("async function loadHistory(")
+        helpers_js = app_src[start:end]
+        # Static checks for loadHistory / loadOlder / resolveRowId wiring
+        self.assertIn("older.done = rawRows.length < HISTORY_PAGE;", app_src)
+        self.assertIn("const { combined, prepended, reorder } = mergeOlderHistoryPage(rawRows, older);", app_src)
+        self.assertIn("chatEntries(normalizeHistoryRows(data.messages || []))", app_src)
+        self.assertNotIn("m.id < older.minId", app_src)
+        self.assertIn("activity.forgetRenderedTrees(replacedActivityIds);", app_src)
+        self.assertIn("row.hermesMiniMsg.aliasRowIds.includes(target.messageId)", app_src)
+        self.assertIn("older.rawRows = older.rawRows.filter(keepRow);", app_src)
+        script = helpers_js + """
+        const assert = require("node:assert/strict");
+        const tracker = { seenIds: new Set(), rawRows: [], loadedRows: [] };
+
+        // Page 1: archived job + archived absorbed user row, assistant reply, later Dec 3 message,
+        // and a re-inserted active folded row whose display_order jumped after the Dec 3 message.
+        const page1 = [
+          { id: 61280, role: "user", active: 0, compacted: 1, timestamp: 1000, message_uid: "u-job-1", display_kind: "job_delivery", content: "job 1" },
+          { id: 61318, role: "user", active: 0, compacted: 1, timestamp: 1100, message_uid: "u-user-1", content: "start fast" },
+          { id: 68834, role: "assistant", active: 1, compacted: 0, timestamp: 1105, message_uid: "u-asst-1", content: "logged fast" },
+          { id: 68918, role: "assistant", active: 1, compacted: 0, timestamp: 5000, message_uid: "u-asst-2", content: "sleep logged" },
+          // Re-inserted active folded row with higher id but earlier timestamp (1000)
+          { id: 68833, role: "user", active: 1, compacted: 0, timestamp: 1000, message_uid: "u-job-1", absorbed_message_uids: JSON.stringify(["u-user-1"]), content: "job 1 + start fast" },
+          // Sub-second steer jitter (6ms) must preserve server order
+          { id: 69075, role: "user", active: 1, compacted: 0, timestamp: 6000.419, message_uid: "u-steer", display_kind: "steer", content: "steer" },
+          { id: 69076, role: "assistant", active: 1, compacted: 0, timestamp: 6000.413, message_uid: "u-asst-3", content: "reply" },
+        ];
+        for (const m of page1) { tracker.seenIds.add(m.id); tracker.rawRows.push(m); }
+        tracker.loadedRows = normalizeHistoryRows(tracker.rawRows);
+        assert.deepEqual(
+          (tracker.loadedRows[0]._aliasRowIds || []).slice().sort((a, b) => a - b),
+          [61280, 61318],
+          "suppressed archived job and absorbed row IDs are preserved as alias link targets on the folded row"
+        );
+        assert.deepEqual(
+          tracker.loadedRows.map((m) => m.id),
+          [68833, 68834, 68918, 69075, 69076],
+          "archived dup + absorbed row dropped, out-of-order active row moved chronologically, 6ms jitter kept"
+        );
+
+        // Page 2 (normal older page): contains re-inserted first two chat messages with HIGHER ids (68780, 68781)
+        // plus an older archived message (34639), a shifted already-seen row (68834), and a cross-page archived dup.
+        const page2 = [
+          { id: 68780, role: "user", active: 1, compacted: 0, timestamp: 100, message_uid: "u-first-user", content: "Move fasting alerts here" },
+          { id: 68781, role: "assistant", active: 1, compacted: 0, timestamp: 105, message_uid: "u-first-asst", content: "Moving alerts" },
+          { id: 34639, role: "tool", active: 0, compacted: 1, timestamp: 110, message_uid: "u-first-tool", content: "{}" },
+          { id: 68834, role: "assistant", active: 1, compacted: 0, timestamp: 1105, message_uid: "u-asst-1", content: "logged fast" },
+          { id: 59999, role: "user", active: 0, compacted: 1, timestamp: 1000, message_uid: "u-user-1", content: "start fast" },
+        ];
+        const m2 = mergeOlderHistoryPage(page2, tracker);
+        assert.equal(m2.reorder, false, "normal older page takes fast prepend path");
+        assert.deepEqual(
+          m2.prepended.map((m) => m.id),
+          [68780, 68781, 34639],
+          "higher-id re-inserted start-of-chat rows preserved while seen id and cross-page absorbed dup dropped"
+        );
+
+        // Cross-page inversion case: a re-inserted Day-1 message (ts=150) landed on Page 1,
+        // and Page 2 has messages from ts=100 and ts=200 -> merge must trigger reorder and place ts=150 between 100 and 200.
+        const p1Cross = [
+          { id: 9001, role: "user", active: 1, compacted: 0, timestamp: 500, message_uid: "u-late", content: "late" },
+          { id: 9002, role: "user", active: 1, compacted: 0, timestamp: 150, message_uid: "u-early-reinserted", content: "early reinserted" },
+        ];
+        const tracker2 = { seenIds: new Set([9001, 9002]), rawRows: [...p1Cross], loadedRows: normalizeHistoryRows(p1Cross) };
+        const cross = mergeOlderHistoryPage([
+          { id: 1001, role: "user", active: 0, compacted: 1, timestamp: 100, message_uid: "u-day1-a", content: "day1 a" },
+          { id: 1002, role: "assistant", active: 0, compacted: 1, timestamp: 200, message_uid: "u-day1-b", content: "day1 b" },
+        ], tracker2);
+        assert.equal(cross.reorder, true, "cross-page inversion triggers global reorder");
+        assert.deepEqual(
+          cross.combined.map((m) => m.id),
+          [1001, 9002, 1002, 9001],
+          "Page 1 early-timestamp row lands in its true chronological slot inside Page 2"
+        );
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
 
 if __name__ == "__main__":
     unittest.main()

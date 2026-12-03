@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.6] — 2026-12-04
+
+### Fixed
+
+- Chat history ordering and deduplication after editing messages in compacted chats (`dashboard/app.js`, `dashboard/activity.js`, `dashboard/sw.js`):
+  - Deduplicates archived rows (`active = 0` / `compacted = 1`) superseded by active or folded rows via `message_uid` and `absorbed_message_uids`, preserving suppressed scheduled-job row IDs as deep-link jump aliases on unexpanded fallback bubbles.
+  - Restores true chronological placement for re-inserted active rows whose `display_order` jumped ahead of later messages while keeping normal server order (including sub-second steer/assistant jitter) untouched.
+  - Tracks older-page pagination by seen row IDs and full raw page history instead of `m.id < minId`, keeping re-inserted start-of-chat rows intact, resolving cross-page ordering seams while preserving saved activity panels and scroll position, and keeping the local page cache aligned after in-chat edits.
+
 ## [0.4.5] — 2026-12-03
 
 ### Fixed

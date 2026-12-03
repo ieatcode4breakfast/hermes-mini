@@ -1638,6 +1638,7 @@ export function createActivity(deps = {}) {
       if (beforeList) {
         for (const rec of beforeList) {
           const node = fromSavedRecord(rec, sid || "").el;
+          node.hermesMiniActivityId = rec.id;
           if (logEl) logEl.append(node);
         }
       }
@@ -1646,6 +1647,7 @@ export function createActivity(deps = {}) {
       if (afterList) {
         for (const rec of afterList) {
           const node = fromSavedRecord(rec, sid || "").el;
+          node.hermesMiniActivityId = rec.id;
           if (logEl) logEl.append(node);
         }
       }
@@ -1813,6 +1815,9 @@ export function createActivity(deps = {}) {
     abandonActive,
     loadSessionTrees,
     renderHistoryTrees,
+    forgetRenderedTrees: (ids) => {
+      for (const id of ids || []) renderedIds.delete(id);
+    },
     restoreLiveTree,
     clearLogState,
     onVisibilityChange,
