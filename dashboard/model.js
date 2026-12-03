@@ -69,7 +69,18 @@ function displaySwitchWarning(message) {
     });
 }
 
-export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDialog, showToast, chip }) {
+export function createModelPicker({
+  rpc,
+  api,
+  getSid,
+  isDraft,
+  isBusy,
+  isSessionAuthority = () => false,
+  mutateSession = null,
+  confirmDialog,
+  showToast,
+  chip,
+}) {
   const info = { model: "", provider: "", reasoning: "", fast: false };
   let pendingPick = null;
   let settled = false;
@@ -153,7 +164,7 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
     if (typeof payload.provider === "string" && payload.provider) info.provider = payload.provider;
     if (typeof payload.reasoning_effort === "string") info.reasoning = payload.reasoning_effort;
     if (typeof payload.fast === "boolean") info.fast = payload.fast;
-    if (pendingPick?.sid !== getSid() || payload.running === false) pendingPick = null;
+    if (pendingPick?.sid !== getSid() || payload.running === false || (isSessionAuthority() && typeof payload.model === "string" && Boolean(payload.model))) pendingPick = null;
     paintChip();
     if (sheet && sheet.classList.contains("open")) renderList();
   }
@@ -214,35 +225,39 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
   }
 
   function draftCreateParams() {
-    const params = {};
+    const params = { source: "tui" };
     if (!draftPick && draftDefault?.model) {
       params.model = draftDefault.model;
       if (draftDefault.provider) params.provider = draftDefault.provider;
     }
     const effort = draftEffort || draftDefault?.reasoning || "";
-    if (effort) params.reasoning_effort = effort;
+    if (effort) {
+      if (isSessionAuthority()) params.reasoning = effort;
+      else params.reasoning_effort = effort;
+    }
     return params;
   }
 
   async function defaultCreateParams() {
+    const params = { source: "tui" };
     try {
       const [payload, reasoningRes] = await Promise.all([
         rpc("model.options", { explicit_only: true }, 60000).catch(() => null),
         rpc("config.get", { key: "reasoning" }, 15000).catch(() => null),
       ]);
-      const params = {};
       if (typeof payload?.model === "string" && payload.model) {
         params.model = payload.model;
         if (typeof payload.provider === "string" && payload.provider) params.provider = payload.provider;
       }
       if (typeof reasoningRes?.value === "string" && reasoningRes.value) {
-        params.reasoning_effort = reasoningRes.value;
+        if (isSessionAuthority()) params.reasoning = reasoningRes.value;
+        else params.reasoning_effort = reasoningRes.value;
       }
       return params;
     } catch {
       /* fall back to Hermes default if options cannot be read yet */
     }
-    return {};
+    return params;
   }
 
   async function applyDraftModel(sid, isCurrent) {
@@ -269,7 +284,7 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
       const warning = extraWarning(result, HERMES_CHAT_MODEL.test(pick.model));
       if (warning) showPersistentToast("Model switched with a warning.", { detail: warning, tone: "neutral" });
       applied.model = result.value;
-      applied.provider = pick.provider;
+      applied.provider = result.provider || pick.provider;
     }
 
     if (effort) {
@@ -327,6 +342,35 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
   }
 
   async function requestModelSwitch(model, provider, sid, isCurrent, confirmed = false) {
+    if (isSessionAuthority() && typeof mutateSession === "function") {
+      const confirmToken = typeof confirmed === "string" ? confirmed : "";
+      const payload = {
+        model,
+        ...(provider ? { provider } : {}),
+        ...(confirmToken ? { confirm: confirmToken } : {}),
+      };
+      const result = (await mutateSession(sid, "model", payload, { withGeneration: true, timeoutMs: 60000 })) || {};
+      if (!isCurrent()) return null;
+      if (result.status === "confirmation_required") {
+        if (confirmToken) throw new Error("Hermes didn’t accept the confirmation.");
+        const nextToken = typeof result.confirm === "string" ? result.confirm : "";
+        if (!nextToken) throw new Error("Hermes didn’t supply a confirmation token.");
+        const warning = result.confirm_message || result.warning || "Switching models may increase the cost of this chat.";
+        const ok = await confirmDialog({
+          title: "Switch model?",
+          message: displaySwitchWarning(warning),
+          confirmLabel: "Switch",
+        });
+        if (!ok || !isCurrent()) return null;
+        return requestModelSwitch(model, provider, sid, isCurrent, nextToken);
+      }
+      const deferred = result.status === "deferred" || Boolean(result.deferred);
+      const resolvedModel = (typeof result.model === "string" && result.model)
+        || (typeof result.value === "string" && result.value)
+        || model;
+      const resolvedProvider = (typeof result.provider === "string" && result.provider) || provider;
+      return { ...result, value: resolvedModel, model: resolvedModel, provider: resolvedProvider, deferred };
+    }
     const selection = provider ? `${model} --provider ${provider}` : model;
     const params = { session_id: sid, key: "model", value: `${selection} --global` };
     if (confirmed) params.confirm_expensive_model = true;
@@ -350,11 +394,12 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
     const pickerView = view;
     const result = await requestModelSwitch(model, provider, sid, () => sid === getSid() && pickerView === view);
     if (!result) return null;
-    if (result.deferred) {
+    if (result.deferred || result.status === "deferred") {
       pendingPick = { model, provider, sid };
     } else {
-      info.model = String(result.value || model);
-      if (provider) info.provider = provider;
+      info.model = String(result.model || result.value || model);
+      const nextProvider = result.provider || provider;
+      if (nextProvider) info.provider = nextProvider;
       pendingPick = null;
     }
     paintChip();
@@ -916,5 +961,51 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
   chip?.addEventListener("click", () => void open());
   paintChip();
 
-  return { setInfo, showDraft, ensureDraftDefault, resetDraft, draftCreateParams, defaultCreateParams, applyDraftModel, close, isBusy };
+  async function onSessionUpdated(payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (payload.status === "confirmation_required" && typeof payload.confirm === "string" && payload.confirm) {
+      const sid = getSid();
+      const warning = payload.confirm_message || payload.warning || "Switching models may increase the cost of this chat.";
+      const ok = await confirmDialog({
+        title: "Switch model?",
+        message: displaySwitchWarning(warning),
+        confirmLabel: "Switch",
+      });
+      if (ok && sid && sid === getSid() && typeof mutateSession === "function") {
+        try {
+          const res = (await mutateSession(
+            sid,
+            "model",
+            { ...(payload.payload || {}), confirm: payload.confirm },
+            { withGeneration: true, timeoutMs: 60000 },
+          )) || {};
+          if (sid !== getSid()) return;
+          if (typeof res.model === "string" && res.model) info.model = res.model;
+          if (typeof res.provider === "string" && res.provider) info.provider = res.provider;
+          pendingPick = null;
+          paintChip();
+          if (sheet && sheet.classList.contains("open")) renderList();
+          return;
+        } catch (err) {
+          showPersistentToast("Couldn’t switch models.", { detail: err?.message || String(err) });
+        }
+      }
+      pendingPick = null;
+      if (typeof payload.committed_model === "string" && payload.committed_model) info.model = payload.committed_model;
+      if (typeof payload.committed_provider === "string" && payload.committed_provider) info.provider = payload.committed_provider;
+      paintChip();
+      if (sheet && sheet.classList.contains("open")) renderList();
+      return;
+    }
+    if (payload.status === "refused") {
+      pendingPick = null;
+      if (typeof payload.model === "string" && payload.model) info.model = payload.model;
+      if (typeof payload.provider === "string" && payload.provider) info.provider = payload.provider;
+      paintChip();
+      if (sheet && sheet.classList.contains("open")) renderList();
+      showPersistentToast("Couldn’t switch models.", { detail: payload.reason || "" });
+    }
+  }
+
+  return { setInfo, onSessionUpdated, showDraft, ensureDraftDefault, resetDraft, draftCreateParams, defaultCreateParams, applyDraftModel, close, isBusy };
 }

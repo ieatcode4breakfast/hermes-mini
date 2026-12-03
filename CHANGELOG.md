@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.5] — 2026-12-03
+
+### Fixed
+
+- Full compatibility with Hermes v0.23.5 and v0.23.6 unified gateway (`session_authority`) deployments across both signed-in and unlocked local Webapp setups, while preserving full backward compatibility with standalone dashboards and Hermes v0.23.0–v0.23.4 (`dashboard/app.js`, `dashboard/model.js`, `dashboard/drawer.js`, `dashboard/sw.js`):
+  - Detects canonical session authority directly from `gateway.ready`, tracks revision and turn-generation fences across session creation, resume, live events, and send receipts, and formats `session.create` (`reasoning` vs `reasoning_effort`, explicit `source: "tui"`) and `prompt.submit` (`submission_id`, `clarify_batch`) deterministically.
+  - Supports WebSocket ticket authentication on unified gateway Webapp listeners (both behind sign-in and unlocked local launch links using browser session storage).
+  - Routes Edit & Resend, model switching (including confirmation prompts and deferred mid-turn switches), branching, archiving, and draft cancellation through canonical version-fenced `session.mutate` / `session.detach` flows.
+  - Keeps Stop, mid-turn Steer, live approval/clarify cards, staged image uploads + persisted image thumbnails on reload, deleted-session recovery (`not_found`), and Chats sidebar listing/pagination (`source: "local"` with `created_source: "tui"`, plus pinned-row pagination clamping) working cleanly on Hermes v0.23.5+.
+  - Tightened hidden-row history filtering so internal hidden user rows without a leading `[System:…]` notice never render as user bubbles.
+
 ## [0.4.4] — 2026-12-02
 
 ### Fixed

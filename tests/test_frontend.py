@@ -719,7 +719,9 @@ class SocketAuthOrderTest(unittest.TestCase):
     def test_gate_is_known_before_the_socket_query_is_chosen(self):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         fn = app[app.index("async function connect()"):app.index("// Thread attach:")]
-        self.assertLess(fn.index("const token = await sessionToken();"), fn.index("if (window.__HERMES_AUTH_REQUIRED__)"))
+        self.assertLess(fn.index("const token = await sessionToken();"), fn.index('if (window.__HERMES_AUTH_REQUIRED__ || !token || window.__HERMES_UI_SURFACE__ === "webapp")'))
+        self.assertLess(fn.index("/api/webapp/socket-ticket?socket=gateway"), fn.index("/api/auth/ws-ticket"))
+        self.assertIn("hermes.webapp.session.v1:", app)
 
 
 class ChatsPanelShadeTest(unittest.TestCase):
@@ -2516,6 +2518,1078 @@ assert.equal(mountCount, 2);
 """
         run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class CanonicalProtocolCompatibilityTest(unittest.TestCase):
+    """Hermes v0.23.5 canonical session-authority protocol + 0.23.0-0.23.4 legacy sidecar compatibility."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        cls.model = (DASHBOARD / "model.js").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _slice(src, start_marker, end_marker):
+        start = src.index(start_marker)
+        end = src.index(end_marker, start)
+        return src[start:end]
+
+    def test_fix1_deterministic_protocol_detection_and_no_blind_retries(self):
+        for removed in ("_createReasoningKey", "_submitIncludesId", "isInvalidParamsError", "function rpcRaw("):
+            self.assertNotIn(removed, self.app)
+        rpc_block = self._slice(self.app, "function newSubmissionId()", "\nfunction onFrame(")
+        ready_block = self._slice(self.app, "function onGatewayReady(", "\n// Reconnect, heartbeat")
+        closed_block = self._slice(self.app, "function onSocketClosed(", "\n// Connection trouble")
+        on_event_block = self._slice(self.app, "function onEvent(event) {", "\n// A broadcast (session-less)")
+
+        script = f"""
+import assert from "node:assert/strict";
+
+const RPC_TIMEOUT_MS = 100;
+const sentFrames = [];
+globalThis.WebSocket = {{ OPEN: 1 }};
+const state = {{
+  ws: {{ readyState: 1 }},
+  wsReady: false,
+  sessionAuthority: false,
+  revision: null,
+  executionGeneration: null,
+  subscriptionId: null,
+  connectionEpoch: 0,
+  readyWaiter: null,
+  pending: new Map(),
+  reqSeq: 0,
+  readOnly: false,
+  viewedUnsent: false,
+  liveSid: "sid-1",
+  cards: new Map(),
+  turn: null,
+  stream: null,
+  streaming: false,
+  narration: {{}},
+}};
+const approvalUi = {{ refresh: async () => {{}} }};
+const botScreen = {{ onRpcReady() {{}}, onRpcDisconnected() {{}} }};
+const modelUi = {{ setInfo() {{}} }};
+const activity = {{}};
+const startPing = () => {{}};
+const stopPing = () => {{}};
+const noteOffline = () => {{}};
+const scheduleReconnect = () => {{}};
+const sendFrame = (frame) => {{ sentFrames.push(frame); }};
+const newRequestId = () => "req-1";
+
+{rpc_block}
+{ready_block}
+{closed_block}
+{on_event_block}
+
+// 1. Canonical gateway.ready -> sessionAuthority = true
+onGatewayReady({{ session_authority: true }});
+assert.equal(state.sessionAuthority, true);
+assert.equal(sentFrames[0].method, "client.capabilities");
+
+// Canonical session.create uses reasoning + source: "tui"
+rpc("session.create", {{ reasoning: "high", model: "m" }}).catch(() => {{}});
+assert.equal(sentFrames[1].method, "session.create");
+assert.equal(sentFrames[1].params.reasoning, "high");
+assert.equal(sentFrames[1].params.source, "tui");
+assert.ok(!("reasoning_effort" in sentFrames[1].params));
+
+// Canonical prompt.submit includes submission_id + clarify_batch: true and strips truncate/confirm keys
+rpc("prompt.submit", {{
+  session_id: "sid-1",
+  text: "hello",
+  confirm_truncate: true,
+  truncate_before_row_id: 5,
+}}).catch(() => {{}});
+assert.equal(sentFrames[2].method, "prompt.submit");
+assert.ok(sentFrames[2].params.submission_id);
+assert.equal(sentFrames[2].params.clarify_batch, true);
+assert.ok(!("confirm_truncate" in sentFrames[2].params));
+assert.ok(!("truncate_before_row_id" in sentFrames[2].params));
+
+// session.info updates revision and executionGeneration
+onEvent({{ type: "session.info", session_id: "sid-1", payload: {{ revision: 12, execution_generation: 4 }} }});
+assert.equal(state.revision, 12);
+assert.equal(state.executionGeneration, 4);
+
+// Socket close resets sessionAuthority and fences
+onSocketClosed(state.ws);
+assert.equal(state.sessionAuthority, false);
+assert.equal(state.revision, null);
+assert.equal(state.executionGeneration, null);
+assert.equal(state.subscriptionId, null);
+
+// 2. Legacy gateway.ready (no session_authority) -> sessionAuthority = false
+state.ws = {{ readyState: 1 }};
+onGatewayReady({{ version: "0.23.4" }});
+assert.equal(state.sessionAuthority, false);
+
+// Legacy session.create uses reasoning_effort + source: "tui"
+rpc("session.create", {{ reasoning: "medium", model: "m" }}).catch(() => {{}});
+const legacyCreate = sentFrames.at(-1).params;
+assert.equal(legacyCreate.reasoning_effort, "medium");
+assert.equal(legacyCreate.source, "tui");
+assert.ok(!("reasoning" in legacyCreate));
+
+// Legacy prompt.submit omits submission_id and clarify_batch, keeps legacy truncate keys
+rpc("prompt.submit", {{
+  session_id: "sid-1",
+  text: "edited",
+  submission_id: "should-strip",
+  clarify_batch: true,
+  confirm_truncate: true,
+  truncate_before_row_id: 9,
+}}).catch(() => {{}});
+const legacySubmit = sentFrames.at(-1).params;
+assert.ok(!("submission_id" in legacySubmit));
+assert.ok(!("clarify_batch" in legacySubmit));
+assert.equal(legacySubmit.confirm_truncate, true);
+assert.equal(legacySubmit.truncate_before_row_id, 9);
+onSocketClosed(state.ws);
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_fix2_and_fix4_model_create_params_and_model_switch_dual_protocol(self):
+        script = f"""
+import assert from "node:assert/strict";
+import {{ createModelPicker }} from "file://{DASHBOARD / "model.js"}";
+
+globalThis.document = {{
+  createElement: () => ({{
+    className: "",
+    textContent: "",
+    classList: {{ toggle() {{}} }},
+    setAttribute() {{}},
+    append() {{}},
+    addEventListener() {{}},
+    querySelector: () => null,
+  }}),
+  createTextNode: (t) => ({{ textContent: t }}),
+}};
+
+let sessionAuthority = true;
+const rpcCalls = [];
+const mutateCalls = [];
+const confirmCalls = [];
+let optionsShouldFail = false;
+
+const picker = createModelPicker({{
+  rpc: async (method, params) => {{
+    rpcCalls.push({{ method, params }});
+    if (optionsShouldFail) throw new Error("offline");
+    if (method === "model.options") return {{ model: "openai/gpt-5", provider: "openai", providers: [] }};
+    if (method === "config.get") return {{ value: "high" }};
+    if (method === "config.set") {{
+      if (!params.confirm_expensive_model) {{
+        return {{ confirm_required: true, confirm_message: "Costs more" }};
+      }}
+      return {{ value: "anthropic/claude-sonnet", warning: "" }};
+    }}
+    return {{}};
+  }},
+  api: async () => ({{}}),
+  getSid: () => "sid-1",
+  isDraft: () => false,
+  isBusy: () => false,
+  isSessionAuthority: () => sessionAuthority,
+  mutateSession: async (sid, operation, payload, opts) => {{
+    mutateCalls.push({{ sid, operation, payload, opts }});
+    if (payload.model === "expensive/model" && !payload.confirm) {{
+      return {{ status: "confirmation_required", confirm: "tok-123", confirm_message: "Expensive!" }};
+    }}
+    if (payload.model === "deferred/model") {{
+      return {{ status: "deferred", model: "deferred/model", provider: "openrouter", revision: 6 }};
+    }}
+    return {{ model: payload.model, provider: payload.provider || "openai", revision: 5, execution_generation: 2 }};
+  }},
+  confirmDialog: async (cfg) => {{
+    confirmCalls.push(cfg);
+    return true;
+  }},
+  showToast: () => {{}},
+  chip: null,
+}});
+
+// Canonical defaultCreateParams -> source: "tui" + reasoning
+let def = await picker.defaultCreateParams();
+assert.deepEqual(def, {{ source: "tui", model: "openai/gpt-5", provider: "openai", reasoning: "high" }});
+
+// Legacy defaultCreateParams -> source: "tui" + reasoning_effort
+sessionAuthority = false;
+def = await picker.defaultCreateParams();
+assert.deepEqual(def, {{ source: "tui", model: "openai/gpt-5", provider: "openai", reasoning_effort: "high" }});
+
+// Error fallback still includes source: "tui"
+optionsShouldFail = true;
+def = await picker.defaultCreateParams();
+assert.deepEqual(def, {{ source: "tui" }});
+optionsShouldFail = false;
+
+// draftCreateParams includes source: "tui" in both modes
+await picker.showDraft();
+sessionAuthority = true;
+assert.equal(picker.draftCreateParams().source, "tui");
+sessionAuthority = false;
+assert.equal(picker.draftCreateParams().source, "tui");
+
+// Canonical model switch with confirmation_required -> token resend via mutateSession, never config.set
+sessionAuthority = true;
+const chip = {{ hidden: false, label: "", querySelector() {{ return null; }}, setAttribute() {{}}, addEventListener() {{}} }};
+const rpcCalls2 = [];
+const mutateCalls2 = [];
+const picker2 = createModelPicker({{
+  rpc: async (method, params) => {{
+    rpcCalls2.push({{ method, params }});
+    if (method === "config.set") {{
+      if (!params.confirm_expensive_model) return {{ confirm_required: true, confirm_message: "Legacy warn" }};
+      return {{ value: "legacy/model" }};
+    }}
+    return {{}};
+  }},
+  api: async () => ({{}}),
+  getSid: () => "sid-2",
+  isDraft: () => false,
+  isBusy: () => false,
+  isSessionAuthority: () => sessionAuthority,
+  mutateSession: async (sid, operation, payload, opts) => {{
+    mutateCalls2.push({{ sid, operation, payload, opts }});
+    if (payload.model === "expensive/model" && !payload.confirm) {{
+      return {{ status: "confirmation_required", confirm: "tok-99", confirm_message: "Canonical warn" }};
+    }}
+    if (payload.model === "deferred/model") {{
+      return {{ status: "deferred", model: "deferred/model", provider: "p1", revision: 11 }};
+    }}
+    return {{ model: payload.model, provider: payload.provider, revision: 10 }};
+  }},
+  confirmDialog: async (cfg) => {{ confirmCalls.push(cfg); return true; }},
+  showToast: () => {{}},
+  chip,
+}});
+
+const res1 = await picker2.applyDraftModel("sid-2", () => true);
+assert.deepEqual(res1, {{}});
+
+// Simulate pickModel via draft -> non-draft switch by calling pick flow through DOM-free path:
+// Test applyDraftModel when draftPick is set? Draft pick is internal, so exercise via chip/sheet or exposed helpers.
+// Let's mount minimal DOM to trigger pickModel directly on a live session!
+const makeDomNode = (tag) => {{
+  const children = [];
+  const listeners = {{}};
+  const n = {{
+    tagName: tag.toUpperCase(),
+    className: "",
+    children,
+    hidden: false,
+    disabled: false,
+    value: "",
+    tabIndex: 0,
+    style: {{}},
+    attrs: {{}},
+    dataset: {{}},
+    classList: {{
+      _s: new Set(),
+      add(...xs) {{ xs.forEach((x) => this._s.add(x)); }},
+      remove(...xs) {{ xs.forEach((x) => this._s.delete(x)); }},
+      toggle(x, on) {{ if (on) this._s.add(x); else this._s.delete(x); }},
+      contains(x) {{ return this._s.has(x); }},
+    }},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    getAttribute(k) {{ return this.attrs[k] ?? null; }},
+    hasAttribute(k) {{ return k in this.attrs; }},
+    append(...xs) {{ children.push(...xs.filter(Boolean)); }},
+    replaceChildren(...xs) {{ children.length = 0; children.push(...xs.filter(Boolean)); }},
+    insertAdjacentHTML() {{}},
+    addEventListener(type, fn) {{ (listeners[type] ||= []).push(fn); }},
+    dispatch(type, ev = {{}}) {{ (listeners[type] || []).forEach((fn) => fn(ev)); }},
+    querySelector(sel) {{
+      if (sel === ".model-row-model" || sel === ".model-card") return null;
+      return null;
+    }},
+    querySelectorAll() {{ return []; }},
+    closest() {{ return null; }},
+    matches() {{ return false; }},
+    showPopover() {{}},
+    hidePopover() {{}},
+    focus() {{}},
+    remove() {{}},
+    contains() {{ return false; }},
+  }};
+  return n;
+}};
+const bodyChildren = [];
+const popListeners = [];
+globalThis.window = {{
+  addEventListener(type, fn) {{ if (type === "popstate") popListeners.push(fn); }},
+  removeEventListener() {{}},
+}};
+globalThis.history = {{
+  state: null,
+  pushState(st) {{ this.state = st; }},
+  back() {{
+    this.state = null;
+    for (const fn of popListeners) fn({{ state: null }});
+  }},
+}};
+globalThis.requestAnimationFrame = (fn) => fn();
+globalThis.document = {{
+  body: {{ append(...xs) {{ bodyChildren.push(...xs); }} }},
+  activeElement: null,
+  createElement: (tag) => makeDomNode(tag),
+  createTextNode: (t) => ({{ textContent: t }}),
+  getElementById: () => null,
+  querySelector: () => null,
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+
+const sheetChip = makeDomNode("button");
+const rpcCalls3 = [];
+const mutateCalls3 = [];
+const confirmCalls3 = [];
+let modelOptionsPayload = {{
+  model: "base/model",
+  provider: "openai",
+  providers: [{{
+    slug: "openai",
+    name: "OpenAI",
+    configured: true,
+    models: ["expensive/model", "deferred/model", "legacy/model"],
+  }}],
+}};
+
+const picker3 = createModelPicker({{
+  rpc: async (method, params) => {{
+    rpcCalls3.push({{ method, params }});
+    if (method === "model.options") return modelOptionsPayload;
+    if (method === "config.get") return {{ value: "medium" }};
+    if (method === "config.set" && params.key === "model") {{
+      if (!params.confirm_expensive_model) return {{ confirm_required: true, confirm_message: "Legacy confirm" }};
+      return {{ value: "legacy/model" }};
+    }}
+    return {{}};
+  }},
+  api: async () => ({{}}),
+  getSid: () => "sid-3",
+  isDraft: () => false,
+  isBusy: () => false,
+  isSessionAuthority: () => sessionAuthority,
+  mutateSession: async (sid, operation, payload, opts) => {{
+    mutateCalls3.push({{ sid, operation, payload, opts }});
+    if (payload.model === "expensive/model" && !payload.confirm) {{
+      return {{ status: "confirmation_required", confirm: "tok-42", confirm_message: "Expensive model!" }};
+    }}
+    if (payload.model === "deferred/model") {{
+      return {{ status: "deferred", model: "deferred/model", provider: "openai", revision: 12 }};
+    }}
+    return {{ model: payload.model, provider: payload.provider, revision: 13 }};
+  }},
+  confirmDialog: async (cfg) => {{ confirmCalls3.push(cfg); return true; }},
+  showToast: () => {{}},
+  chip: sheetChip,
+}});
+
+// Open sheet to build model cards
+sheetChip.dispatch("click");
+await new Promise((r) => setTimeout(r, 10));
+const sheetEl = bodyChildren.find((n) => n.className === "model-sheet");
+const findCards = (node) => {{
+  const out = [];
+  if (node && node.className === "model-option") out.push(node);
+  for (const ch of (node && node.children) || []) out.push(...findCards(ch));
+  return out;
+}};
+const cards = findCards(sheetEl);
+assert.equal(cards.length, 3);
+
+// Canonical switch with confirmation_required -> resend with confirm token
+sessionAuthority = true;
+cards[0].dispatch("click");
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(mutateCalls3.length, 2);
+assert.equal(mutateCalls3[0].operation, "model");
+assert.deepEqual(mutateCalls3[0].payload, {{ model: "expensive/model", provider: "openai" }});
+assert.deepEqual(mutateCalls3[0].opts, {{ withGeneration: true, timeoutMs: 60000 }});
+assert.deepEqual(mutateCalls3[1].payload, {{ model: "expensive/model", provider: "openai", confirm: "tok-42" }});
+assert.equal(rpcCalls3.filter((c) => c.method === "config.set" && c.params.key === "model").length, 0);
+assert.equal(confirmCalls3.at(-1).message, "Expensive model!");
+
+// Canonical deferred switch
+cards[1].dispatch("click");
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(mutateCalls3.length, 3);
+assert.equal(mutateCalls3[2].payload.model, "deferred/model");
+
+// Legacy switch -> config.set key: "model" + confirm_expensive_model
+sessionAuthority = false;
+cards[2].dispatch("click");
+await new Promise((r) => setTimeout(r, 10));
+const legacyModelSets = rpcCalls3.filter((c) => c.method === "config.set" && c.params.key === "model");
+assert.equal(legacyModelSets.length, 2);
+assert.equal(legacyModelSets[0].params.value, "legacy/model --provider openai --global");
+assert.equal(legacyModelSets[1].params.confirm_expensive_model, true);
+assert.equal(mutateCalls3.length, 3);
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_fix3_mutate_session_retry_and_submit_edit_dual_protocol(self):
+        mutate_block = self._slice(self.app, "// Revision- and generation-fenced canonical session.mutate helper", "\nfunction onFrame(")
+        sub_id_block = self._slice(self.app, "function newSubmissionId()", "\nfunction normalizeRpcParams(")
+        submit_edit_block = self._slice(self.app, "async function submitEdit() {", "\n// Removes a message")
+        script = f"""
+import assert from "node:assert/strict";
+
+const RPC_TIMEOUT_MS = 120000;
+const rpcCalls = [];
+let conflictOnce = true;
+const state = {{
+  sessionAuthority: true,
+  revision: 4,
+  executionGeneration: 2,
+  ready: true,
+  liveSid: "sid-edit",
+  storedId: "sid-edit",
+  viewedUnsent: false,
+  sending: false,
+  streaming: false,
+  attachments: [],
+  editing: null,
+  localStartAt: 0,
+}};
+const older = {{ sid: "sid-edit", done: true }};
+const els = {{ input: {{ value: "updated text" }} }};
+const row = {{
+  isConnected: true,
+  hermesMiniMsg: {{ role: "user", ts: 100 }},
+}};
+const chatRows = () => [row];
+const expandPastes = (v) => v;
+const resolveRowId = async () => 42;
+const endEdit = () => {{ state.editing = null; }};
+const removeFrom = () => {{}};
+const addUserBubble = () => {{}};
+const scheduleTurnPaint = () => {{}};
+const ensureTurn = () => ({{}});
+const updateComposer = () => {{}};
+const scrollToBottom = () => {{}};
+const nowSec = () => 200;
+const sysLine = (msg) => {{ throw new Error("unexpected sysLine: " + msg); }};
+const errorText = (e) => e?.message || String(e);
+const activity = {{ pruneSessionFrom: async () => {{}} }};
+const newRequestId = () => "req-" + rpcCalls.length;
+const rpc = async (method, params) => {{
+  rpcCalls.push({{ method, params }});
+  if (method === "session.mutate" && conflictOnce) {{
+    conflictOnce = false;
+    const err = new Error("conflict");
+    err.data = {{ reason: "revision_conflict", revision: 9, execution_generation: 3 }};
+    throw err;
+  }}
+  if (method === "session.mutate") {{
+    return {{ session_id: params.session_id, operation: params.operation, revision: 10, execution_generation: 3 }};
+  }}
+  return {{ ok: true }};
+}};
+
+{sub_id_block}
+{mutate_block}
+{submit_edit_block}
+
+// 1. Canonical submitEdit: rewind mutation retries on revision_conflict, then clean prompt.submit
+state.editing = {{ row, saved: {{}} }};
+await submitEdit();
+const mutates = rpcCalls.filter((c) => c.method === "session.mutate");
+assert.equal(mutates.length, 2);
+assert.equal(mutates[0].params.expected_revision, 4);
+assert.equal(mutates[0].params.expected_generation, 2);
+assert.equal(mutates[0].params.operation, "rewind");
+assert.deepEqual(mutates[0].params.payload, {{ target_message_id: 42 }});
+assert.equal(mutates[1].params.expected_revision, 9);
+assert.equal(mutates[1].params.expected_generation, 3);
+assert.equal(state.revision, 10);
+assert.equal(state.executionGeneration, 3);
+
+const canonicalSubmit = rpcCalls.find((c) => c.method === "prompt.submit").params;
+assert.equal(canonicalSubmit.session_id, "sid-edit");
+assert.ok(canonicalSubmit.submission_id);
+assert.equal(canonicalSubmit.text, "updated text");
+assert.equal(canonicalSubmit.clarify_batch, true);
+assert.ok(!("confirm_truncate" in canonicalSubmit));
+assert.ok(!("truncate_before_row_id" in canonicalSubmit));
+
+// mutateSession withGeneration: false omits expected_generation
+rpcCalls.length = 0;
+await mutateSession("sid-edit", "archive", {{ archived: true }}, {{ withGeneration: false }});
+assert.equal(rpcCalls[0].method, "session.mutate");
+assert.ok(!("expected_generation" in rpcCalls[0].params));
+assert.equal(rpcCalls[0].params.expected_revision, 10);
+
+// 2. Legacy submitEdit: no session.mutate, keeps confirm_truncate + truncate_before_row_id
+rpcCalls.length = 0;
+state.sessionAuthority = false;
+state.streaming = false;
+state.editing = {{ row, saved: {{}} }};
+await submitEdit();
+assert.equal(rpcCalls.filter((c) => c.method === "session.mutate").length, 0);
+const legacySubmit = rpcCalls.find((c) => c.method === "prompt.submit").params;
+assert.equal(legacySubmit.confirm_truncate, true);
+assert.equal(legacySubmit.truncate_before_row_id, 42);
+assert.ok(!("submission_id" in legacySubmit));
+assert.ok(!("clarify_batch" in legacySubmit));
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_fix5_steer_and_interrupt_dual_protocol(self):
+        steer_block = self._slice(self.app, "async function steer() {", "\nasync function stop() {")
+        stop_block = self._slice(self.app, "async function stop() {", "\n// Grow with the text")
+        script = f"""
+import assert from "node:assert/strict";
+
+const rpcCalls = [];
+let sendCount = 0;
+let steerAnswer = {{ status: "queued", execution_generation: 5 }};
+let interruptAnswer = {{ revision: 15, execution_generation: 6 }};
+
+const state = {{
+  sessionAuthority: true,
+  liveSid: "sid-run",
+  revision: 14,
+  executionGeneration: 5,
+  sending: false,
+  streaming: false,
+  pastes: [],
+  mentions: [],
+  expectSteerAck: false,
+  stoppedByUser: false,
+}};
+const els = {{ input: {{ value: "steer me" }} }};
+const draftSkills = () => [];
+const expandPastes = (v) => v;
+const expandMentions = (v) => v;
+const autosize = () => {{}};
+const updateComposer = () => {{}};
+const openCards = () => [];
+const closeOpenCards = () => {{}};
+const sealTurnForCard = () => {{}};
+const addUserBubble = () => null;
+const scheduleTurnPaint = () => {{}};
+const ensureTurn = () => ({{}});
+const scrollToBottom = () => {{}};
+const sysLine = (msg) => {{ throw new Error("unexpected sysLine: " + msg); }};
+const errorText = (e) => e?.message || String(e);
+const send = async () => {{ sendCount += 1; }};
+const rpc = async (method, params) => {{
+  rpcCalls.push({{ method, params }});
+  if (method === "session.steer") return steerAnswer;
+  if (method === "session.interrupt") return interruptAnswer;
+  return {{}};
+}};
+
+{steer_block}
+{stop_block}
+
+// 1. Canonical steer includes execution_generation
+await steer();
+assert.equal(rpcCalls[0].method, "session.steer");
+assert.equal(rpcCalls[0].params.execution_generation, 5);
+assert.equal(sendCount, 0);
+
+// 2. Canonical steer rejected WITHOUT delivered: false (timed-out steer) -> MUST NOT fall back to send()
+rpcCalls.length = 0;
+els.input.value = "timed out steer";
+steerAnswer = {{ status: "rejected", execution_generation: 5 }};
+await steer();
+assert.equal(sendCount, 0);
+
+// 3. Canonical steer rejected WITH delivered: false -> safe to fall back to send()
+els.input.value = "idle steer";
+steerAnswer = {{ status: "rejected", delivered: false, execution_generation: 5 }};
+await steer();
+assert.equal(sendCount, 1);
+
+// 4. Canonical stop includes execution_generation and updates fences
+rpcCalls.length = 0;
+await stop();
+assert.equal(rpcCalls[0].method, "session.interrupt");
+assert.equal(rpcCalls[0].params.execution_generation, 5);
+assert.equal(state.revision, 15);
+assert.equal(state.executionGeneration, 6);
+
+// 5. Legacy steer & stop omit execution_generation, legacy rejected falls back to send()
+state.sessionAuthority = false;
+rpcCalls.length = 0;
+sendCount = 0;
+els.input.value = "legacy steer";
+steerAnswer = {{ status: "rejected" }};
+await steer();
+assert.ok(!("execution_generation" in rpcCalls[0].params));
+assert.equal(sendCount, 1);
+
+rpcCalls.length = 0;
+await stop();
+assert.ok(!("execution_generation" in rpcCalls[0].params));
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_fix6_canonical_approvals_and_clarify_dual_protocol(self):
+        restore_block = self._slice(self.app, "function restoreCanonicalPrompt(", "\nfunction finishAttach(")
+        finish_attach_block = self._slice(self.app, "function finishAttach(", "\n// Read-only chats")
+        on_event_block = self._slice(self.app, "function onEvent(event) {", "\n// A broadcast (session-less)")
+        respond_approval_block = self._slice(self.app, "function respondApproval(", "\nfunction resolveApproval(")
+        resolve_approval_block = self._slice(self.app, "function resolveApproval(", "\n// The same resolved Question card")
+        resolve_clarify_block = self._slice(self.app, "function resolveClarify(", "\n// A message sent while")
+        close_open_block = self._slice(self.app, "function closeOpenCards() {", "\nfunction rejectServerRequest(")
+        show_approval_block = self._slice(self.app, "function showApproval(", "\n// A password, secret")
+        show_clarify_block = self._slice(self.app, "function showCanonicalClarify(", "\n// A multi-select question")
+        run_clarify_block = self._slice(self.app, "async function runClarifyStep(", "\n// ---------- \"connect an app\"")
+
+        script = f"""
+import assert from "node:assert/strict";
+import * as clarifyFlow from "file://{DASHBOARD / "clarify.js"}";
+
+function makeEl(tag, cls = "") {{
+  const listeners = {{}};
+  const n = {{
+    tagName: tag.toUpperCase(),
+    className: cls,
+    children: [],
+    parentNode: null,
+    disabled: false,
+    classList: {{
+      _s: new Set(cls.split(/\\s+/).filter(Boolean)),
+      add(...xs) {{ xs.forEach((x) => this._s.add(x)); }},
+      remove(...xs) {{ xs.forEach((x) => this._s.delete(x)); }},
+      toggle(x, on) {{ if (on) this._s.add(x); else this._s.delete(x); }},
+      contains(x) {{ return this._s.has(x); }},
+    }},
+    setAttribute() {{}},
+    append(...xs) {{
+      for (const x of xs) {{
+        if (!x) continue;
+        x.parentNode = this;
+        this.children.push(x);
+      }}
+    }},
+    replaceChildren(...xs) {{
+      this.children.length = 0;
+      this.append(...xs);
+    }},
+    remove() {{
+      if (this.parentNode) {{
+        const i = this.parentNode.children.indexOf(this);
+        if (i >= 0) this.parentNode.children.splice(i, 1);
+      }}
+    }},
+    querySelector(sel) {{
+      if (sel === ".actions") return this.children.find((c) => c.className === "actions") || null;
+      return null;
+    }},
+    addEventListener(type, fn) {{ (listeners[type] ||= []).push(fn); }},
+  }};
+  return n;
+}}
+globalThis.document = {{
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (t) => ({{ textContent: t }}),
+}};
+
+const rpcCalls = [];
+const state = {{
+  sessionAuthority: true,
+  liveSid: "sid-p",
+  storedId: "sid-p",
+  executionGeneration: 8,
+  readOnly: false,
+  viewedUnsent: false,
+  streaming: false,
+  stream: null,
+  ready: false,
+  composerLocked: false,
+  cards: new Map(),
+  turn: null,
+}};
+const els = {{ log: makeEl("div", "log"), status: {{ textContent: "" }} }};
+const el = (tag, cls, text) => {{
+  const n = makeEl(tag, cls);
+  if (text !== undefined) n.textContent = text;
+  return n;
+}};
+const rpc = async (method, params) => {{
+  rpcCalls.push({{ method, params }});
+  return {{ status: "resolved", remaining: [] }};
+}};
+const setEmptyState = () => {{}};
+const sealTurnForCard = () => {{}};
+const scrollToBottom = () => {{}};
+const removeCard = (id) => {{
+  const c = state.cards.get(id);
+  if (c) {{ c.el.remove(); state.cards.delete(id); }}
+}};
+const syncConnectionCards = () => {{}};
+const setStatus = () => {{}};
+const seedInflight = () => {{}};
+const touchTurn = () => {{}};
+const activity = {{ restoreLiveTree() {{}} }};
+const paintTurn = () => {{}};
+const updateComposer = () => {{}};
+const onServerRequest = () => {{}};
+const answerServerRequest = () => {{}};
+const rejectServerRequest = () => {{}};
+const renderClarify = () => {{}};
+const fillResolvedClarify = () => {{}};
+const clarifyAnswerText = (v) => String(v);
+const errorText = (e) => e?.message || String(e);
+const sysLine = (msg) => {{ throw new Error("unexpected sysLine: " + msg); }};
+const modelUi = {{ setInfo() {{}} }};
+const APPROVAL_OUTCOMES = {{ once: "Approved once", deny: "Denied" }};
+const QUESTION_SENT_INSTEAD = "Skipped";
+const APPROVAL_SENT_INSTEAD = "Skipped";
+
+{restore_block}
+{finish_attach_block}
+{on_event_block}
+{respond_approval_block}
+{resolve_approval_block}
+{resolve_clarify_block}
+{close_open_block}
+{show_approval_block}
+{show_clarify_block}
+{run_clarify_block}
+
+// 1. Resume restores canonical prompts preserving prompt_id and execution_generation
+finishAttach([], false, null, null, [
+  {{ kind: "approval", prompt_id: "ap-1", execution_generation: 7, command: "rm -rf /tmp/x", choices: ["once", "deny"] }},
+  {{ kind: "clarify", prompt_id: "cl-1", execution_generation: 7, question: "Pick one?", choices: ["A", "B"], multi_select: false }},
+]);
+assert.ok(state.cards.has("ap-1"));
+assert.ok(state.cards.has("cl-1"));
+assert.equal(state.cards.get("ap-1").params.execution_generation, 7);
+assert.equal(state.cards.get("cl-1").params.prompt_id, "cl-1");
+
+// Canonical approval.respond uses prompt_id and execution_generation
+await respondApproval(state.cards.get("ap-1"), "once");
+assert.deepEqual(rpcCalls[0], {{
+  method: "approval.respond",
+  params: {{ session_id: "sid-p", execution_generation: 7, prompt_id: "ap-1", choice: "once" }},
+}});
+
+// Canonical clarify answers via clarify.respond
+rpcCalls.length = 0;
+await runClarifyStep("cl-1", state.cards.get("cl-1"), (flow) => clarifyFlow.answerCurrent(flow, "A"));
+assert.deepEqual(rpcCalls[0], {{
+  method: "clarify.respond",
+  params: {{ session_id: "sid-p", execution_generation: 7, prompt_id: "cl-1", answer: "A" }},
+}});
+assert.equal(state.cards.get("cl-1").resolved, true);
+
+// 2. Live events: approval.request / approval.settled / clarify.request / clarify.settled
+onEvent({{ type: "approval.request", session_id: "sid-p", payload: {{ prompt_id: "ap-2", execution_generation: 8, command: "ls", choices: ["once", "deny"] }} }});
+assert.ok(state.cards.has("ap-2"));
+assert.equal(state.cards.get("ap-2").resolved, undefined);
+onEvent({{ type: "approval.settled", session_id: "sid-p", payload: {{ prompt_id: "ap-2", execution_generation: 8 }} }});
+assert.equal(state.cards.get("ap-2").resolved, true);
+
+onEvent({{ type: "clarify.request", session_id: "sid-p", payload: {{ prompt_id: "cl-2", execution_generation: 8, question: "Ready?", choices: ["Yes"] }} }});
+assert.ok(state.cards.has("cl-2"));
+onEvent({{ type: "clarify.settled", session_id: "sid-p", payload: {{ prompt_id: "cl-2", execution_generation: 8 }} }});
+assert.equal(state.cards.get("cl-2").resolved, true);
+
+// 3. Legacy batch clarify continues using clarify.lock, and legacy approval.respond uses request_id
+state.sessionAuthority = false;
+rpcCalls.length = 0;
+showClarify("batch-1", {{ session_id: "sid-p", questions: [{{ qid: "q1", question: "Batch?", choices: ["One"] }}] }});
+await runClarifyStep("batch-1", state.cards.get("batch-1"), (flow) => clarifyFlow.answerCurrent(flow, "One"));
+assert.equal(rpcCalls[0].method, "clarify.lock");
+assert.deepEqual(rpcCalls[0].params, {{ request_id: "batch-1", question_id: "q1", answer: "One" }});
+
+rpcCalls.length = 0;
+await respondApproval({{ params: {{ session_id: "sid-p", request_id: "legacy-req-1" }} }}, "deny");
+assert.deepEqual(rpcCalls[0], {{
+  method: "approval.respond",
+  params: {{ session_id: "sid-p", request_id: "legacy-req-1", choice: "deny" }},
+}});
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_fix7_branch_archive_and_close_dual_protocol(self):
+        mutate_block = self._slice(self.app, "// Revision- and generation-fenced canonical session.mutate helper", "\nfunction onFrame(")
+        create_thread_block = self._slice(self.app, "async function createThread() {", "\n// Tags a chat")
+        cleanup_block = self._slice(self.app, "let unsentCreatedSid = null;", "\nfunction openDraft(")
+        open_fresh_block = self._slice(self.app, "async function openFreshChat() {", "\n// A New chat has no server id")
+        branch_block = self._slice(self.app, "async function branchFrom(row) {", "\n// Mark unread / Mark read")
+
+        script = f"""
+import assert from "node:assert/strict";
+
+const RPC_TIMEOUT_MS = 120000;
+const STORE_KEY = "hermesMiniStoredId";
+class AuthRedirect extends Error {{}}
+const rpcCalls = [];
+let draftEpoch = 1;
+let applyDraftReturns = null;
+let winnerHomeId = "other-home";
+let copiedMessagesOverride = null;
+
+const state = {{
+  sessionAuthority: true,
+  revision: 3,
+  executionGeneration: 1,
+  subscriptionId: "sub-orig",
+  liveSid: "live-orig",
+  storedId: "live-orig",
+  homeId: null,
+  viewedId: null,
+  viewedUnsent: false,
+  viewedTitle: "",
+  ready: true,
+  streaming: false,
+  sending: false,
+  switching: false,
+  editing: false,
+  readOnly: false,
+}};
+const modelUi = {{
+  defaultCreateParams: async () => ({{ source: "tui" }}),
+  draftCreateParams: () => ({{ source: "tui" }}),
+  ensureDraftDefault: async () => {{}},
+  applyDraftModel: async () => applyDraftReturns,
+  resetDraft: () => {{}},
+  setInfo: () => {{}},
+}};
+const drawerApi = {{ refresh() {{}} }};
+const api = async () => ({{}});
+const safeStorageSet = () => {{}};
+const registerAppChat = async () => winnerHomeId;
+const registerNewChat = async () => {{}};
+const persistView = () => {{}};
+const updateCaption = () => {{}};
+const confirmDialog = async () => true;
+const showToast = () => {{}};
+const resolveRowId = async () => 77;
+const fetchTranscript = async () => [{{ id: 76, role: "user" }}, {{ id: 77, role: "assistant", text: "ok" }}];
+const branchRows = (rows) => rows;
+const sameText = (a, b) => a === b;
+const syncActionAvailability = () => {{}};
+const switchSession = async () => {{}};
+const setStatus = () => {{}};
+const sysLine = (msg) => {{ throw new Error("unexpected sysLine: " + msg); }};
+const errorText = (e) => e?.message || String(e);
+const newRequestId = () => "req-" + rpcCalls.length;
+
+const rpc = async (method, params) => {{
+  rpcCalls.push({{ method, params }});
+  if (method === "session.create") {{
+    return {{
+      session_id: "live-new",
+      stored_session_id: "stored-new",
+      subscription_id: "sub-new",
+      revision: 0,
+      execution_generation: 0,
+      info: {{}},
+    }};
+  }}
+  if (method === "session.mutate" && params.operation === "branch") {{
+    return {{
+      session_id: params.session_id,
+      operation: "branch",
+      branched_session_id: "branch-child-1",
+      copied_messages: copiedMessagesOverride ?? 2,
+      revision: 4,
+      execution_generation: 1,
+    }};
+  }}
+  if (method === "session.branch") {{
+    return {{
+      session_id: "branch-live-legacy",
+      stored_session_id: "branch-stored-legacy",
+      message_count: 2,
+      messages: [{{ id: 1, role: "user", text: "hi" }}, {{ id: 2, role: "assistant", text: "ok" }}],
+    }};
+  }}
+  return {{ ok: true }};
+}};
+
+{mutate_block}
+{create_thread_block}
+{cleanup_block}
+{open_fresh_block}
+{branch_block}
+
+// 1. Canonical branchFrom uses session.mutate branch + branched_session_id + copied_messages
+const row = {{
+  isConnected: true,
+  hermesMiniMsg: {{ role: "assistant", text: "ok" }},
+  querySelector: () => null,
+}};
+copiedMessagesOverride = 5; // includes tool/system rows beyond the 2 visible branchRows
+await branchFrom(row);
+assert.equal(rpcCalls[0].method, "session.mutate");
+assert.equal(rpcCalls[0].params.operation, "branch");
+assert.deepEqual(rpcCalls[0].params.payload, {{ through_message_id: 77 }});
+assert.equal(rpcCalls[0].params.expected_generation, 1);
+assert.equal(rpcCalls.filter((c) => c.method === "session.mutate" && c.params.operation === "archive").length, 0);
+copiedMessagesOverride = null;
+
+// 2. Canonical createThread orphan archive uses session.mutate archive (no expected_generation)
+rpcCalls.length = 0;
+await createThread();
+const arch = rpcCalls.find((c) => c.method === "session.mutate" && c.params.operation === "archive");
+assert.ok(arch);
+assert.deepEqual(arch.params.payload, {{ archived: true }});
+assert.ok(!("expected_generation" in arch.params));
+
+// 2b. Canonical cleanupAbandonedUnsentChat uses session.mutate archive without expected_generation
+rpcCalls.length = 0;
+unsentCreatedSid = "orphan-canon";
+cleanupAbandonedUnsentChat("orphan-canon");
+const orphanArch = rpcCalls.find((c) => c.method === "session.mutate" && c.params.operation === "archive");
+assert.ok(orphanArch);
+assert.equal(orphanArch.params.session_id, "orphan-canon");
+assert.ok(!("expected_generation" in orphanArch.params));
+
+// 3. Canonical openFreshChat cancel uses session.detach + session.mutate archive (never session.close)
+rpcCalls.length = 0;
+state.viewedUnsent = true;
+state.liveSid = null;
+applyDraftReturns = null;
+await openFreshChat();
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(rpcCalls.filter((c) => c.method === "session.close").length, 0);
+const detachCall = rpcCalls.find((c) => c.method === "session.detach");
+assert.deepEqual(detachCall.params, {{ session_id: "live-new", subscription_id: "sub-new" }});
+const archAfterDetach = rpcCalls.find((c) => c.method === "session.mutate" && c.params.operation === "archive");
+assert.ok(archAfterDetach);
+assert.equal(archAfterDetach.params.session_id, "stored-new");
+assert.ok(!("expected_generation" in archAfterDetach.params));
+
+// 4. Legacy mode: branchFrom -> session.branch, createThread -> session.archive, openFreshChat -> session.close
+state.sessionAuthority = false;
+state.viewedUnsent = false;
+state.liveSid = "live-orig";
+rpcCalls.length = 0;
+await branchFrom(row);
+assert.equal(rpcCalls[0].method, "session.branch");
+assert.equal(rpcCalls[0].params.count, 2);
+
+rpcCalls.length = 0;
+await createThread();
+assert.ok(rpcCalls.some((c) => c.method === "session.archive" && c.params.archived === true));
+
+rpcCalls.length = 0;
+unsentCreatedSid = "orphan-legacy";
+cleanupAbandonedUnsentChat("orphan-legacy");
+assert.ok(rpcCalls.some((c) => c.method === "session.archive" && c.params.session_id === "orphan-legacy" && c.params.archived === true));
+
+rpcCalls.length = 0;
+state.viewedUnsent = true;
+state.liveSid = null;
+await openFreshChat();
+assert.ok(rpcCalls.some((c) => c.method === "session.close" && c.params.session_id === "live-new"));
+assert.equal(rpcCalls.filter((c) => c.method === "session.detach").length, 0);
+"""
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+
+
+
+class CanonicalAudit3RegressionTest(unittest.TestCase):
+    def test_canonical_top_level_generation_and_image_attachments_and_hidden_filter(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+
+        # 1. onEvent adopts top-level execution_generation monotonically
+        on_event_idx = app.index("function onEvent(event) {")
+        on_event_head = app[on_event_idx:on_event_idx + 1200]
+        self.assertIn("event.execution_generation", on_event_head)
+        self.assertIn("eventGen >= state.executionGeneration", on_event_head)
+
+        # 2. normalizeRpcParams strips attachments in legacy mode and send() attaches staged images in canonical mode
+        norm_idx = app.index("function normalizeRpcParams(method, params) {")
+        norm_block = app[norm_idx:app.index("function rpc(", norm_idx)]
+        self.assertIn("delete next.attachments;", norm_block)
+        self.assertIn("const uploaded = await rpc(\"image.attach_bytes\"", app)
+        self.assertIn("stagedImages.push({ path, mime })", app)
+        self.assertIn("...(stagedImages.length ? { attachments: stagedImages } : {})", app)
+        self.assertIn("submitRes.execution_generation", app)
+
+        # 3. hidden user rows without leading [System:...] remain hidden
+        if "LEADING_SYSTEM_NOTICE" in app:
+            hidden_idx = app.index('if (kind === "hidden") {')
+            hidden_block = app[hidden_idx:hidden_idx + 450]
+            self.assertIn("if (!LEADING_SYSTEM_NOTICE.test(trimmed)) continue;", hidden_block)
+
+
+class CanonicalAudit4RegressionTest(unittest.TestCase):
+    def test_canonical_not_found_image_history_and_deferred_model_updates(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        model = (DASHBOARD / "model.js").read_text(encoding="utf-8")
+
+        # 1. Canonical not_found & permission_denied handling
+        self.assertIn("function rpcReason(error)", app)
+        self.assertIn('reason === "not_found"', app)
+        self.assertIn('if (!isMissing(error)) throw error;', app)
+
+        # 2. Canonical persisted image suffix parsing
+        self.assertIn("Image attached(?: at)?:", app)
+        self.assertIn('What do you see in this image?', app)
+
+        # 3. Deferred canonical model switch clearing & session.updated handler
+        self.assertIn("void modelUi.onSessionUpdated?.(payload);", app)
+        self.assertIn("async function onSessionUpdated(payload)", model)
+        self.assertIn('payload.status === "confirmation_required"', model)
+        self.assertIn('payload.status === "refused"', model)
+        self.assertIn('isSessionAuthority() && typeof payload.model === "string" && Boolean(payload.model)', model)
+
+
+class CanonicalLocalSourceRegressionTest(unittest.TestCase):
+    def test_canonical_local_source_preserves_created_source_resumability(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        drawer = (DASHBOARD / "drawer.js").read_text(encoding="utf-8")
+        self.assertIn("function isResumableSession(meta)", app)
+        self.assertIn("if (!isResumableSession(meta))", app)
+        self.assertIn('const REPLYABLE_CSV = [...REPLYABLE_SOURCES, "local"].join(",");', drawer)
+        self.assertIn('const FOREIGN_CSV = [...FOREIGN_SOURCES, "local"].join(",");', drawer)
+        self.assertIn("while (seq === st.seq && items.length < FOREIGN_PAGE_SIZE && !exhausted && nextOffset < total)", drawer)
+        self.assertIn("while (seq === st.seq && st.rows.length < PAGE_SIZE && !st.exhausted && st.next < st.total)", drawer)
+        self.assertIn("if (st.rows.length || (!st.exhausted && st.next < st.total)) list.append(sentinel);", drawer)
+        self.assertIn("st.next = Math.min(raws.length, PAGE_SIZE);", drawer)
+        self.assertIn("st.next += Math.min(moreRaws.length, PAGE_SIZE);", drawer)
+        self.assertIn("st.next += Math.min(raws.length, PAGE_SIZE);", drawer)
+        open_fresh = app[app.index("async function openFreshChat()"):app.index("async function openFreshChat()") + 800]
+        self.assertLess(open_fresh.index("if (!isCurrent()) return false;"), open_fresh.index("state.revision = created.revision;"))
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_canonical_local_source_normalize_in_node(self):
+        res = subprocess.run(
+            ["node", "--input-type=module", "-e", f"""
+            import assert from "node:assert/strict";
+            globalThis.window = {{ addEventListener() {{}} }};
+            globalThis.document = {{ querySelector: () => null, addEventListener() {{}}, documentElement: {{}} }};
+            const {{ normalize, isForeignListed }} = await import({json.dumps((DASHBOARD / "drawer.js").as_uri())});
+            const tuiLocal = normalize({{ id: "s1", source: "local", created_source: "tui", message_count: 2 }});
+            assert.equal(tuiLocal.source, "tui");
+            assert.equal(tuiLocal.readOnly, false);
+            assert.equal(isForeignListed(tuiLocal, "home"), false);
+            const cliLocal = normalize({{ id: "s2", source: "local", created_source: "cli", message_count: 2 }});
+            assert.equal(cliLocal.source, "cli");
+            assert.equal(cliLocal.readOnly, true);
+            assert.equal(isForeignListed(cliLocal, "home"), true);
+            const deskLocal = normalize({{ id: "s3", source: "local", created_source: "desktop", message_count: 2 }});
+            assert.equal(deskLocal.source, "desktop");
+            assert.equal(deskLocal.readOnly, true);
+            assert.equal(isForeignListed(deskLocal, "home"), true);
+            """],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == "__main__":

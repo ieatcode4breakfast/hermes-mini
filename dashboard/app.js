@@ -46,6 +46,11 @@ const NEW_VIEW = "new"; // VIEW_KEY value for a New chat that was never sent (it
 // Sources the PWA may resume and continue. Resuming writes to the session (it retires queued rows and can start an
 // auto-continue turn), so every other source (Discord, Desktop, cron, ...) is only ever read, over REST.
 const RESUMABLE_SOURCES = new Set(["tui"]);
+function isResumableSession(meta) {
+  if (!meta) return false;
+  return RESUMABLE_SOURCES.has(meta.source)
+    || (meta.source === "local" && RESUMABLE_SOURCES.has(meta.created_source));
+}
 const HIDDEN_SOURCE_SET = new Set(HIDDEN_SOURCES);
 const RPC_TIMEOUT_MS = 120000;
 const CONNECT_TIMEOUT_MS = 15000;
@@ -126,6 +131,11 @@ const savedView = safeStorageGet(VIEW_KEY);
 const state = {
   ws: null,
   wsReady: false, // gateway.ready seen on the current socket
+  sessionAuthority: false, // true when gateway.ready advertises session_authority (Hermes v0.23.5+)
+  revision: null, // current session CAS runtime_revision (create/resume/mutate/session.info)
+  executionGeneration: null, // current session execution_generation (create/resume/mutate/session.info)
+  subscriptionId: null, // current session subscription_id (for canonical session.detach)
+  pendingResumePrompts: [], // canonical prompts carried from session.resume into finishAttach
   hiddenTurn: false, // the running turn is display_kind "hidden" (message.start): nothing of it is drawn
   stream: null, // the running turn's chunk cursor { turnId, segment, applied } (streamChunk)
   historyRows: [], // the rows the last loadHistory drew, oldest first (seedInflight checks them)
@@ -171,6 +181,8 @@ const modelUi = createModelPicker({
   getSid: () => state.liveSid,
   isDraft: () => state.viewedUnsent && !state.liveSid,
   isBusy: () => state.streaming,
+  isSessionAuthority: () => Boolean(state.sessionAuthority),
+  mutateSession: (sid, operation, payload, opts) => mutateSession(sid, operation, payload, opts),
   confirmDialog,
   showToast,
   chip: $("modelChip"),
@@ -485,6 +497,23 @@ function lastLogBubbleRow() {
 // injected into this document. Collect it once from the dashboard root; a gated deployment
 // withholds it and the app falls back to cookie auth.
 let sessionTokenPromise = null;
+function readWebappSessionToken() {
+  try {
+    const raw = sessionStorage.getItem(`hermes.webapp.session.v1:${JSON.stringify([location.origin, PREFIX])}`);
+    if (!raw) return "";
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === "string") return parsed;
+      if (parsed && typeof parsed.token === "string") return parsed.token;
+    } catch {
+      return raw;
+    }
+  } catch {
+    /* sessionStorage unavailable */
+  }
+  return "";
+}
+
 function sessionToken() {
   if (window.__HERMES_SESSION_TOKEN__) return Promise.resolve(window.__HERMES_SESSION_TOKEN__);
   if (!sessionTokenPromise) {
@@ -493,11 +522,13 @@ function sessionToken() {
       .then((html) => {
         const match = /__HERMES_SESSION_TOKEN__="([^"]+)"/.exec(html);
         const gated = /__HERMES_AUTH_REQUIRED__=(true|false)/.exec(html);
+        const surface = /__HERMES_UI_SURFACE__="([^"]+)"/.exec(html);
         if (gated) window.__HERMES_AUTH_REQUIRED__ = gated[1] === "true";
-        window.__HERMES_SESSION_TOKEN__ = match ? match[1] : "";
+        if (surface) window.__HERMES_UI_SURFACE__ = surface[1];
+        window.__HERMES_SESSION_TOKEN__ = (match ? match[1] : "") || readWebappSessionToken();
         return window.__HERMES_SESSION_TOKEN__;
       })
-      .catch(() => "");
+      .catch(() => readWebappSessionToken());
   }
   return sessionTokenPromise;
 }
@@ -740,9 +771,9 @@ function chatEntries(messages, { notices = false } = {}) {
     if (kind === "model_switch" || modelOnly(message)) continue;
     if (kind === "hidden") {
       // Fallback if a merged [System:…]\n\n<user message> row arrived without unfolded originals.
-      const rescued = message.role === "user"
-        ? messageText(message).trimStart().replace(LEADING_SYSTEM_NOTICE, "").trimStart()
-        : "";
+      const trimmed = message.role === "user" ? messageText(message).trimStart() : "";
+      if (!LEADING_SYSTEM_NOTICE.test(trimmed)) continue;
+      const rescued = trimmed.replace(LEADING_SYSTEM_NOTICE, "").trimStart();
       if (!rescued || rescued.startsWith("[System:")) continue;
     }
     // Hermes' injected system notices (background task finished, etc.) are not shown at all.
@@ -778,6 +809,17 @@ function chatEntries(messages, { notices = false } = {}) {
     let text = message.role === "assistant" ? displayText(raw) : skill ? skill.text : raw;
     if (message.role === "user") {
       text = text.replace(ATTACHED_CONTEXT_TAIL, "").replace(CONTEXT_WARNINGS_TAIL, "").replace(DISCORD_TRIGGERING_NOTE, "$1");
+      // Canonical Hermes v0.23.5+ persists native image attachments as trailing "[Image attached at: <path>]\n[screenshot]" blocks.
+      const canonicalImgs = /\n\n((?:\[Image attached(?: at)?: [^\n]+\]\n)+)((?:\[screenshot\](?:\n|$))+)$/.exec(text);
+      if (canonicalImgs) {
+        const paths = [...canonicalImgs[1].matchAll(/^\[Image attached(?: at)?: (.+)\]$/gm)].map((m) => m[1]);
+        const placeholders = canonicalImgs[2].split("[screenshot]").length - 1;
+        if (paths.length && paths.length === placeholders) {
+          images.push(...paths);
+          text = text.slice(0, canonicalImgs.index);
+          if (text.trim() === "What do you see in this image?") text = "";
+        }
+      }
       // The server appends an internal @image: reference to a prompt that carried an image (rendered as a thumbnail) and
       // an @file: reference for an attached file (rendered as a chip). Pull them out, then treat the rest as the text.
       for (const m of text.matchAll(/@image:(\S+)/g)) images.push(m[1]);
@@ -844,10 +886,49 @@ function sendFrame(frame) {
   ws.send(JSON.stringify(frame));
 }
 
+function newSubmissionId() {
+  return (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+    ? crypto.randomUUID()
+    : `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function normalizeRpcParams(method, params) {
+  if (!params || typeof params !== "object") return params;
+  if (method === "session.create") {
+    const next = { ...params };
+    if (!next.source) next.source = "tui";
+    if ("reasoning" in next || "reasoning_effort" in next) {
+      const effort = next.reasoning ?? next.reasoning_effort;
+      delete next.reasoning;
+      delete next.reasoning_effort;
+      if (effort) next[state.sessionAuthority ? "reasoning" : "reasoning_effort"] = effort;
+    }
+    return next;
+  }
+  if (method === "prompt.submit") {
+    const next = { ...params };
+    if (state.sessionAuthority) {
+      if (!next.submission_id) next.submission_id = newSubmissionId();
+      next.clarify_batch = true;
+      delete next.confirm_truncate;
+      delete next.truncate_before_row_id;
+      delete next.confirm_deep_truncate;
+      delete next.confirm_empty_truncate;
+    } else {
+      delete next.submission_id;
+      delete next.clarify_batch;
+      delete next.attachments;
+    }
+    return next;
+  }
+  return params;
+}
+
 function rpc(method, params = {}, timeoutMs = RPC_TIMEOUT_MS) {
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
     return Promise.reject(new Error("not connected"));
   }
+  const wireParams = normalizeRpcParams(method, params);
   const id = `v${++state.reqSeq}`;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -865,13 +946,71 @@ function rpc(method, params = {}, timeoutMs = RPC_TIMEOUT_MS) {
       },
     });
     try {
-      sendFrame({ jsonrpc: "2.0", id, method, params });
+      sendFrame({ jsonrpc: "2.0", id, method, params: wireParams });
     } catch (error) {
       state.pending.delete(id);
       clearTimeout(timer);
       reject(error);
     }
   });
+}
+
+// Revision- and generation-fenced canonical session.mutate helper with one retry on fence conflict.
+async function mutateSession(
+  sessionId,
+  operation,
+  payload,
+  { withGeneration = true, timeoutMs = RPC_TIMEOUT_MS, revision = null, generation = null } = {},
+) {
+  const matchesCurrent = Boolean(
+    sessionId && (
+      sessionId === state.liveSid
+      || sessionId === state.storedId
+      || (state.viewedUnsent && !state.liveSid && operation !== "archive")
+    ),
+  );
+  const syncFences = (obj) => {
+    if (!matchesCurrent || !obj || typeof obj !== "object") return;
+    if (Number.isInteger(obj.revision)) state.revision = obj.revision;
+    if (Number.isInteger(obj.execution_generation)) state.executionGeneration = obj.execution_generation;
+  };
+  const expectedRevision = Number.isInteger(revision)
+    ? revision
+    : (matchesCurrent && Number.isInteger(state.revision) ? state.revision : 0);
+  const expectedGeneration = Number.isInteger(generation)
+    ? generation
+    : (matchesCurrent && Number.isInteger(state.executionGeneration) ? state.executionGeneration : 0);
+  const sendOnce = (expRev, expGen) => {
+    const params = {
+      session_id: sessionId,
+      request_id: newRequestId(),
+      expected_revision: expRev,
+      operation,
+      payload,
+    };
+    if (withGeneration) {
+      params.expected_generation = Number.isInteger(expGen) ? expGen : 0;
+    }
+    return rpc("session.mutate", params, timeoutMs);
+  };
+  let result;
+  try {
+    result = await sendOnce(expectedRevision, expectedGeneration);
+  } catch (error) {
+    const data = error && error.data;
+    const reason = (data && data.reason) || (error && error.message);
+    if ((reason === "revision_conflict" || reason === "stale_generation") && data && Number.isInteger(data.revision)) {
+      syncFences(data);
+      const retryGen = withGeneration
+        ? (Number.isInteger(data.execution_generation) ? data.execution_generation : expectedGeneration)
+        : undefined;
+      result = await sendOnce(data.revision, retryGen);
+    } else {
+      throw error;
+    }
+  }
+  syncFences(result);
+  return result;
 }
 
 function onFrame(frame) {
@@ -964,6 +1103,7 @@ function openSocket(url) {
 
 function onGatewayReady(payload) {
   state.wsReady = true;
+  state.sessionAuthority = Boolean(payload && payload.session_authority);
   void approvalUi.refresh();
   state.connectionEpoch += 1;
   // The backend treats a client that never advertises this as too old to answer server requests.
@@ -972,7 +1112,6 @@ function onGatewayReady(payload) {
   startPing();
   // The bot screen keeps its own display.* viewer identity; a new RPC connection mints a fresh one.
   botScreen?.onRpcReady();
-  void payload;
 }
 
 // Reconnect, heartbeat and close handling.
@@ -992,6 +1131,10 @@ function onSocketClosed(ws) {
   if (state.ws === ws) state.ws = null;
   const wasReady = state.wsReady;
   state.wsReady = false;
+  state.sessionAuthority = false;
+  state.revision = null;
+  state.executionGeneration = null;
+  state.subscriptionId = null;
   state.ready = false;
   stopPing();
   for (const call of state.pending.values()) call.reject(new Error("connection lost"));
@@ -1059,8 +1202,14 @@ async function connect() {
     // connection in the console on every load, rescued only by the reconnect).
     const token = await sessionToken();
     let query;
-    if (window.__HERMES_AUTH_REQUIRED__) {
-      const { ticket } = await api("/api/auth/ws-ticket", { method: "POST" });
+    if (window.__HERMES_AUTH_REQUIRED__ || !token || window.__HERMES_UI_SURFACE__ === "webapp") {
+      let ticket = "";
+      try {
+        ({ ticket } = await api("/api/webapp/socket-ticket?socket=gateway", { method: "POST" }));
+      } catch (err) {
+        if (err instanceof AuthRedirect) throw err;
+        ({ ticket } = await api("/api/auth/ws-ticket", { method: "POST" }));
+      }
       query = `ticket=${encodeURIComponent(ticket)}`;
     } else {
       // Loopback dashboards authorize the socket with the session token; only gated
@@ -1122,15 +1271,32 @@ async function createThread() {
   const createParams = await modelUi.defaultCreateParams();
   const created = await rpc("session.create", createParams);
   if (!state.viewedUnsent) state.liveSid = created.session_id;
+  if (!state.viewedUnsent) {
+    if (Number.isInteger(created.revision)) state.revision = created.revision;
+    if (Number.isInteger(created.execution_generation)) state.executionGeneration = created.execution_generation;
+    if (typeof created.subscription_id === "string" && created.subscription_id) state.subscriptionId = created.subscription_id;
+  }
   state.homeId = created.stored_session_id;
   if (!state.viewedUnsent) modelUi.setInfo(created.info, { replace: true });
   safeStorageSet(STORE_KEY, state.homeId);
   const winner = await registerAppChat(state.homeId, true);
   if (winner && winner !== state.homeId) {
     // Another device claimed the home first: discard this empty row and adopt the winner.
-    await rpc("session.archive", { session_id: created.stored_session_id, archived: true }).catch(() => {});
+    if (state.sessionAuthority) {
+      await mutateSession(created.stored_session_id, "archive", { archived: true }, {
+        withGeneration: false,
+        revision: created.revision,
+      }).catch(() => {});
+    } else {
+      await rpc("session.archive", { session_id: created.stored_session_id, archived: true }).catch(() => {});
+    }
     state.homeId = winner;
-    if (!state.viewedUnsent) state.liveSid = null;
+    if (!state.viewedUnsent) {
+      state.liveSid = null;
+      state.revision = null;
+      state.executionGeneration = null;
+      state.subscriptionId = null;
+    }
     safeStorageSet(STORE_KEY, winner);
     return false; // resume the other device's thread
   }
@@ -1237,7 +1403,11 @@ function cleanupAbandonedUnsentChat(leavingId) {
   if (!unsentCreatedSid || unsentCreatedSid !== leavingId) return;
   const orphanId = unsentCreatedSid;
   unsentCreatedSid = null;
-  void rpc("session.archive", { session_id: orphanId, archived: true }).catch(() => {});
+  if (state.sessionAuthority) {
+    void mutateSession(orphanId, "archive", { archived: true }, { withGeneration: false }).catch(() => {});
+  } else {
+    void rpc("session.archive", { session_id: orphanId, archived: true }).catch(() => {});
+  }
   if (orphanId === state.homeId) {
     state.homeId = null;
     void api("/api/plugins/hermes-mini/app-chats/home", { method: "DELETE" }).catch(() => {});
@@ -1253,6 +1423,9 @@ function openDraft(opts = {}) {
   state.viewedUnsent = true;
   state.storedId = null;
   state.liveSid = null;
+  state.revision = null;
+  state.executionGeneration = null;
+  state.subscriptionId = null;
   older.gen += 1;
   older.sid = null;
   older.done = true;
@@ -1284,10 +1457,34 @@ async function openFreshChat() {
   let selected;
   try {
     if (!isCurrent()) return false;
+    if (Number.isInteger(created.revision)) state.revision = created.revision;
+    if (Number.isInteger(created.execution_generation)) state.executionGeneration = created.execution_generation;
+    if (typeof created.subscription_id === "string" && created.subscription_id) state.subscriptionId = created.subscription_id;
     selected = await modelUi.applyDraftModel(created.session_id, isCurrent);
     if (!selected || !isCurrent()) return false;
   } finally {
-    if (!selected || !isCurrent()) void rpc("session.close", { session_id: created.session_id }).catch(() => {});
+    if (!selected || !isCurrent()) {
+      if (state.sessionAuthority) {
+        const detachParams = {
+          session_id: created.session_id,
+          ...(created.subscription_id ? { subscription_id: created.subscription_id } : {}),
+        };
+        void rpc("session.detach", detachParams)
+          .catch(() => {})
+          .then(() => mutateSession(created.stored_session_id || created.session_id, "archive", { archived: true }, {
+            withGeneration: false,
+            revision: created.revision,
+          }))
+          .catch(() => {});
+      } else {
+        void rpc("session.close", { session_id: created.session_id }).catch(() => {});
+      }
+      if (!state.liveSid) {
+        state.revision = null;
+        state.executionGeneration = null;
+        state.subscriptionId = null;
+      }
+    }
   }
   modelUi.resetDraft();
   modelUi.setInfo({ ...created.info, ...selected }, { replace: true });
@@ -1370,12 +1567,24 @@ function reattachChat({ preserveLive = false } = {}) {
   return reattachRun;
 }
 
+function rpcReason(error) {
+  return (error && error.data && typeof error.data.reason === "string" && error.data.reason) || "";
+}
+
 function isLostSession(error) {
-  return /session not found/i.test(errorText(error));
+  const reason = rpcReason(error);
+  if (reason === "not_found") return true;
+  if (state.sessionAuthority && reason === "permission_denied") return true;
+  return /session not found|\bnot_found\b/i.test(errorText(error));
 }
 
 function isMissing(error) {
-  return error instanceof MissingSession || error.status === 404 || /not found/i.test(errorText(error));
+  return (
+    error instanceof MissingSession
+    || error.status === 404
+    || rpcReason(error) === "not_found"
+    || /\bnot[_ ]found\b/i.test(errorText(error))
+  );
 }
 
 // Network and socket failures: retried by the reconnect logic, never shown as a bad chat.
@@ -1388,6 +1597,7 @@ function isConnectionError(error) {
 async function attachHome(fresh) {
   let running = false;
   let openRequests = [];
+  let prompts = [];
   let pendingConnection = null;
   let inflight = null;
   let messageCount = 0;
@@ -1395,14 +1605,18 @@ async function attachHome(fresh) {
     try {
       const resumed = await rpc("session.resume", { session_id: state.homeId });
       state.liveSid = resumed.session_id;
+      if (Number.isInteger(resumed.revision)) state.revision = resumed.revision;
+      if (Number.isInteger(resumed.execution_generation)) state.executionGeneration = resumed.execution_generation;
+      if (typeof resumed.subscription_id === "string" && resumed.subscription_id) state.subscriptionId = resumed.subscription_id;
       modelUi.setInfo(resumed.info, { replace: true });
       running = Boolean(resumed.running);
       openRequests = resumed.open_requests || [];
+      prompts = resumed.prompts || [];
       pendingConnection = resumed.pending_connection || null;
       inflight = resumed.inflight || null;
       messageCount = Number(resumed.message_count) || 0;
     } catch (error) {
-      if (!/not found/i.test(errorText(error))) throw error;
+      if (!isMissing(error)) throw error;
       // The stored home thread no longer exists on the server: start a fresh one.
       state.homeId = null;
       safeStorageSet(STORE_KEY, null);
@@ -1414,6 +1628,7 @@ async function attachHome(fresh) {
   setReadOnly(false);
   updateCaption();
   await loadHistory(messageCount);
+  state.pendingResumePrompts = prompts;
   finishAttach(openRequests, running, pendingConnection, inflight);
 }
 
@@ -1422,7 +1637,7 @@ async function attachHome(fresh) {
 async function attachSession(id) {
   const meta = await api(`/api/sessions/${encodeURIComponent(id)}`);
   if (!meta || meta.archived) throw new MissingSession("This chat is archived.");
-  if (!RESUMABLE_SOURCES.has(meta.source)) {
+  if (!isResumableSession(meta)) {
     if (HIDDEN_SOURCE_SET.has(meta.source)) throw new MissingSession(`This chat does not open in ${AGENT}.`);
     return attachReadOnly(id, meta);
   }
@@ -1430,11 +1645,15 @@ async function attachSession(id) {
   const resumed = await rpc("session.resume", { session_id: id });
   state.storedId = id;
   state.liveSid = resumed.session_id;
+  if (Number.isInteger(resumed.revision)) state.revision = resumed.revision;
+  if (Number.isInteger(resumed.execution_generation)) state.executionGeneration = resumed.execution_generation;
+  if (typeof resumed.subscription_id === "string" && resumed.subscription_id) state.subscriptionId = resumed.subscription_id;
   modelUi.setInfo(resumed.info, { replace: true });
   state.ready = false;
   setReadOnly(false);
   updateCaption();
   await loadHistory(Number(resumed.message_count) || 0);
+  state.pendingResumePrompts = resumed.prompts || [];
   finishAttach(resumed.open_requests || [], Boolean(resumed.running), resumed.pending_connection || null,
     resumed.inflight || null);
   if (!pendingTarget) restoreScroll(id); // a deep link places its own message instead
@@ -1446,13 +1665,16 @@ async function attachReadOnly(id, meta) {
   state.viewedTitle = meta.title || meta.preview || "";
   state.storedId = id;
   state.liveSid = null;
+  state.revision = null;
+  state.executionGeneration = null;
+  state.subscriptionId = null;
   state.ready = false;
   state.streaming = false;
   state.stream = null;
   state.composerLocked = false;
   for (const cardId of [...state.cards.keys()]) removeCard(cardId);
   if (state.editing) endEdit();
-  setReadOnly(true, meta.source || "");
+  setReadOnly(true, meta.source === "local" ? (meta.created_source || "local") : (meta.source || ""));
   updateCaption();
   updateComposer();
   await loadHistory(Number(meta.message_count) || 0);
@@ -1522,13 +1744,37 @@ function streamChunk(stream, payload) {
   return { text: fresh, seal };
 }
 
-function finishAttach(openRequests, running, pendingConnection = null, inflight = null) {
+function restoreCanonicalPrompt(prompt) {
+  if (!prompt || !prompt.prompt_id) return;
+  const pid = String(prompt.prompt_id);
+  if (state.cards.has(pid)) return;
+  const session_id = prompt.session_id || state.liveSid;
+  if (prompt.kind === "approval") {
+    showApproval(pid, {
+      ...prompt,
+      session_id,
+      prompt_id: pid,
+      request_id: pid,
+      canonical: true,
+    });
+  } else if (prompt.kind === "clarify") {
+    showCanonicalClarify({ ...prompt, session_id });
+  }
+}
+
+function finishAttach(openRequests, running, pendingConnection = null, inflight = null, prompts = state.pendingResumePrompts || []) {
   // Cards whose request the server no longer reports as open are stale.
-  const openIds = new Set(openRequests.map((req) => req.id));
+  const promptList = Array.isArray(prompts) ? prompts : [];
+  state.pendingResumePrompts = [];
+  const openIds = new Set([
+    ...openRequests.map((req) => req.id),
+    ...promptList.map((p) => (p && p.prompt_id ? String(p.prompt_id) : "")).filter(Boolean),
+  ]);
   for (const id of [...state.cards.keys()]) {
     if (!openIds.has(id)) removeCard(id);
   }
   for (const req of openRequests) onServerRequest(req.id, req.method, req.params || {});
+  for (const prompt of promptList) restoreCanonicalPrompt(prompt);
   syncConnectionCards(pendingConnection);
   if (els.status.textContent.startsWith("Waiting for your answer")) setStatus("");
   state.streaming = Boolean(running);
@@ -1763,6 +2009,9 @@ async function resetMainChat(item) {
     state.viewedTitle = "";
     state.storedId = null;
     state.liveSid = null;
+    state.revision = null;
+    state.executionGeneration = null;
+    state.subscriptionId = null;
     state.streaming = false;
     if (wasViewing) {
       endEdit(); // an edit in the old main chat belongs to its composer state
@@ -3240,14 +3489,28 @@ async function submitEdit() {
   try {
     const rowId = await resolveRowId(row);
     state.localStartAt = Date.now(); // the message.start that follows is ours, not another device's
-    await rpc("prompt.submit", {
-      session_id: sid,
-      text,
-      confirm_truncate: true,
-      truncate_before_row_id: rowId,
-      ...(deep ? { confirm_deep_truncate: true } : {}),
-      ...(empty ? { confirm_empty_truncate: true } : {}),
-    });
+    if (state.sessionAuthority) {
+      await mutateSession(sid, "rewind", { target_message_id: rowId }, { withGeneration: true });
+      const submitRes = await rpc("prompt.submit", {
+        session_id: sid,
+        submission_id: newSubmissionId(),
+        text,
+        clarify_batch: true,
+      });
+      if (submitRes && Number.isInteger(submitRes.execution_generation) &&
+          (state.executionGeneration === null || submitRes.execution_generation >= state.executionGeneration)) {
+        state.executionGeneration = submitRes.execution_generation;
+      }
+    } else {
+      await rpc("prompt.submit", {
+        session_id: sid,
+        text,
+        confirm_truncate: true,
+        truncate_before_row_id: rowId,
+        ...(deep ? { confirm_deep_truncate: true } : {}),
+        ...(empty ? { confirm_empty_truncate: true } : {}),
+      });
+    }
     truncatedAtRowId = rowId;
   } catch (error) {
     sysLine(`Could not edit this message: ${errorText(error)}`);
@@ -3309,18 +3572,31 @@ async function branchFrom(row) {
     const index = rows.findIndex((message) => Number(message.id) === rowId);
     if (index < 0) throw new Error("this reply is not in the saved chat yet. Try again in a moment.");
     const count = index + 1;
-    const copy = await rpc("session.branch", {
-      session_id: state.liveSid,
-      idempotency_key: newRequestId(),
-      count, // the server's SessionBranchParams take only count (through_message_id is rejected as an extra input)
-    });
-    branchId = copy.stored_session_id;
-    registerAppChat(branchId);
-    const last = (copy.messages || []).at(-1);
-    if (copy.message_count !== count || !last || last.role !== "assistant" || !sameText(last.text, meta.text)) {
-      await rpc("session.archive", { session_id: branchId, archived: true }).catch(() => undefined);
-      branchId = null;
-      throw new Error("the copy did not match this reply, so it was removed.");
+    if (state.sessionAuthority) {
+      const copy = await mutateSession(state.liveSid, "branch", { through_message_id: rowId }, { withGeneration: true });
+      branchId = typeof copy.branched_session_id === "string" ? copy.branched_session_id : null;
+      if (!branchId || !Number.isInteger(copy.copied_messages) || copy.copied_messages <= 0) {
+        if (branchId) {
+          await mutateSession(branchId, "archive", { archived: true }, { withGeneration: false }).catch(() => undefined);
+        }
+        branchId = null;
+        throw new Error("the copy did not match this reply, so it was removed.");
+      }
+      registerAppChat(branchId);
+    } else {
+      const copy = await rpc("session.branch", {
+        session_id: state.liveSid,
+        idempotency_key: newRequestId(),
+        count, // the server's SessionBranchParams take only count (through_message_id is rejected as an extra input)
+      });
+      branchId = copy.stored_session_id;
+      registerAppChat(branchId);
+      const last = (copy.messages || []).at(-1);
+      if (copy.message_count !== count || !last || last.role !== "assistant" || !sameText(last.text, meta.text)) {
+        await rpc("session.archive", { session_id: branchId, archived: true }).catch(() => undefined);
+        branchId = null;
+        throw new Error("the copy did not match this reply, so it was removed.");
+      }
     }
   } catch (error) {
     if (!(error instanceof AuthRedirect)) {
@@ -5110,7 +5386,15 @@ function onEvent(event) {
   // A draft has no runtime either: ignore every chat event, including un-keyed ones.
   if (state.viewedUnsent && !state.liveSid) return;
   if (event.session_id && event.session_id !== state.liveSid) return;
+  const eventGen = Number.isInteger(event.execution_generation)
+    ? event.execution_generation
+    : (Number.isInteger(payload.execution_generation) ? payload.execution_generation : null);
+  if (eventGen !== null && (state.executionGeneration === null || eventGen >= state.executionGeneration)) {
+    state.executionGeneration = eventGen;
+  }
   if (type === "session.info") {
+    if (Number.isInteger(payload.revision)) state.revision = payload.revision;
+    if (Number.isInteger(payload.execution_generation)) state.executionGeneration = payload.execution_generation;
     modelUi.setInfo(payload);
     return;
   }
@@ -5401,6 +5685,50 @@ function onEvent(event) {
       if (isThisChat(payload)) void reattachChat();
       break;
     }
+    case "session.updated": {
+      if (Number.isInteger(payload.revision)) state.revision = payload.revision;
+      if (Number.isInteger(payload.execution_generation)) state.executionGeneration = payload.execution_generation;
+      void modelUi.onSessionUpdated?.(payload);
+      break;
+    }
+    case "approval.request": {
+      if (!payload.prompt_id) break;
+      if (payload.session_id && payload.session_id !== state.liveSid) break;
+      restoreCanonicalPrompt({
+        ...payload,
+        kind: "approval",
+        session_id: payload.session_id || event.session_id || state.liveSid,
+      });
+      break;
+    }
+    case "approval.settled": {
+      const pid = payload.prompt_id ? String(payload.prompt_id) : "";
+      if (!pid) break;
+      const card = state.cards.get(pid)
+        || [...state.cards.values()].find((c) => !c.resolved && c.method === "approval"
+          && (String(c.params.prompt_id || "") === pid || String(c.params.request_id || "") === pid));
+      if (card && !card.resolved) resolveApproval(card, null);
+      break;
+    }
+    case "clarify.request": {
+      if (!payload.prompt_id) break;
+      if (payload.session_id && payload.session_id !== state.liveSid) break;
+      restoreCanonicalPrompt({
+        ...payload,
+        kind: "clarify",
+        session_id: payload.session_id || event.session_id || state.liveSid,
+      });
+      break;
+    }
+    case "clarify.settled": {
+      const pid = payload.prompt_id ? String(payload.prompt_id) : "";
+      if (!pid) break;
+      const card = state.cards.get(pid)
+        || [...state.cards.values()].find((c) => !c.resolved && c.method === "clarify"
+          && String(c.params.prompt_id || "") === pid);
+      if (card && !card.resolved) resolveClarify(card, "cancelled");
+      break;
+    }
     case "session.replay_gap": {
       if (state.readOnly) {
         if (state.ready) void loadHistory().catch(() => undefined);
@@ -5472,8 +5800,20 @@ const APPROVAL_OUTCOMES = {
 };
 
 function respondApproval(entry, choice) {
+  const session_id = entry.params.session_id || state.liveSid;
+  if (state.sessionAuthority) {
+    const gen = Number.isInteger(entry.params.execution_generation)
+      ? entry.params.execution_generation
+      : (Number.isInteger(state.executionGeneration) ? state.executionGeneration : 0);
+    return rpc("approval.respond", {
+      session_id,
+      execution_generation: gen,
+      prompt_id: entry.params.prompt_id ?? entry.params.request_id,
+      choice,
+    });
+  }
   return rpc("approval.respond", {
-    session_id: entry.params.session_id || state.liveSid,
+    session_id,
     request_id: entry.params.request_id,
     choice,
   });
@@ -5601,8 +5941,20 @@ function closeOpenCards() {
   for (const [id, card] of [...state.cards]) {
     if (card.resolved) continue;
     if (card.method === "clarify") {
-      // No answers is cancel-all; answers already locked per question stay locked server-side.
-      answerServerRequest(id, { outcome: "cancelled" });
+      if (card.params && card.params.canonical) {
+        const gen = Number.isInteger(card.params.execution_generation)
+          ? card.params.execution_generation
+          : (Number.isInteger(state.executionGeneration) ? state.executionGeneration : 0);
+        void rpc("clarify.respond", {
+          session_id: card.params.session_id || state.liveSid,
+          execution_generation: gen,
+          prompt_id: card.params.prompt_id,
+          answer: "",
+        }).catch(() => {});
+      } else {
+        // No answers is cancel-all; answers already locked per question stay locked server-side.
+        answerServerRequest(id, { outcome: "cancelled" });
+      }
       resolveClarify(card, "skipped", QUESTION_SENT_INSTEAD);
     } else if (card.method === "approval") {
       respondApproval(card, "deny").catch(() => {}); // the Deny button's own RPC
@@ -5849,6 +6201,25 @@ function bareChoice(choice) {
   return choice.endsWith(suffix) ? choice.slice(0, -suffix.length).trim() : choice;
 }
 
+function showCanonicalClarify(prompt) {
+  const promptId = prompt && prompt.prompt_id ? String(prompt.prompt_id) : "";
+  if (!promptId || state.cards.has(promptId)) return;
+  const question = {
+    qid: promptId,
+    question: String(prompt.question || ""),
+    choices: Array.isArray(prompt.choices) ? prompt.choices : [],
+    multi_select: Boolean(prompt.multi_select),
+  };
+  showClarify(promptId, {
+    ...prompt,
+    session_id: prompt.session_id || state.liveSid,
+    prompt_id: promptId,
+    execution_generation: prompt.execution_generation,
+    questions: [question],
+    canonical: true,
+  });
+}
+
 function showClarify(id, params) {
   const questions = Array.isArray(params.questions) ? params.questions : [];
   if (!questions.length) {
@@ -6066,6 +6437,27 @@ async function runClarifyStep(id, entry, step) {
   const saved = clarifyFlow.saveState(flow);
   const locks = step(flow);
   try {
+    if (entry.params && entry.params.canonical) {
+      for (const lock of locks) {
+        const gen = Number.isInteger(entry.params.execution_generation)
+          ? entry.params.execution_generation
+          : (Number.isInteger(state.executionGeneration) ? state.executionGeneration : 0);
+        const answer = lock.value === null || lock.value === undefined ? "" : String(lock.value);
+        const reply = await rpc("clarify.respond", {
+          session_id: entry.params.session_id || state.liveSid,
+          execution_generation: gen,
+          prompt_id: entry.params.prompt_id,
+          answer,
+        });
+        if (reply && reply.status === "already_resolved") {
+          flow.sent.delete(lock.qid);
+          resolveClarify(entry, "cancelled");
+          return;
+        }
+      }
+      resolveClarify(entry, "submitted");
+      return;
+    }
     let remaining = null;
     for (const lock of locks) {
       const reply = await rpc("clarify.lock", { request_id: id, question_id: lock.qid, answer: lock.value });
@@ -6693,15 +7085,22 @@ async function send() {
 
   try {
     const refs = [];
+    const stagedImages = [];
     for (const item of attachments) {
       if (item.kind === "image") {
         const content_base64 = await imageToJpegBase64(item.file);
         const stem = item.file.name.replace(/\.[^.]+$/, "") || "image";
-        await rpc("image.attach_bytes", {
+        const uploaded = await rpc("image.attach_bytes", {
           session_id: state.liveSid,
           content_base64,
           filename: `${stem}.jpg`,
         });
+        if (state.sessionAuthority) {
+          const path = uploaded && typeof uploaded.path === "string" ? uploaded.path : "";
+          const mime = uploaded && typeof uploaded.mime === "string" && uploaded.mime ? uploaded.mime : "image/jpeg";
+          if (!path) throw new Error("image upload did not return a staged path");
+          stagedImages.push({ path, mime });
+        }
       } else {
         const data_url = await readDataUrl(item.file);
         const attached = await rpc("file.attach", {
@@ -6714,7 +7113,20 @@ async function send() {
     }
     const full = [outgoing, ...refs].filter(Boolean).join("\n");
     state.localStartAt = Date.now(); // the message.start that follows is ours, not another device's
-    await rpc("prompt.submit", { session_id: state.liveSid, text: full });
+    const submitParams = state.sessionAuthority
+      ? {
+          session_id: state.liveSid,
+          submission_id: newSubmissionId(),
+          text: full,
+          clarify_batch: true,
+          ...(stagedImages.length ? { attachments: stagedImages } : {}),
+        }
+      : { session_id: state.liveSid, text: full };
+    const submitRes = await rpc("prompt.submit", submitParams);
+    if (submitRes && Number.isInteger(submitRes.execution_generation) &&
+        (state.executionGeneration === null || submitRes.execution_generation >= state.executionGeneration)) {
+      state.executionGeneration = submitRes.execution_generation;
+    }
     const chatId = state.viewedId;
     if (unsentCreatedSid === chatId) unsentCreatedSid = null;
     if (state.viewedUnsent) {
@@ -6774,8 +7186,18 @@ async function steer() {
   updateComposer();
   let result;
   try {
-    result = await rpc("session.steer", { session_id: state.liveSid, text });
-    if (result && result.status !== "rejected") state.expectSteerAck = true;
+    const steerParams = state.sessionAuthority
+      ? {
+          session_id: state.liveSid,
+          text,
+          execution_generation: Number.isInteger(state.executionGeneration) ? state.executionGeneration : 0,
+        }
+      : { session_id: state.liveSid, text };
+    result = await rpc("session.steer", steerParams);
+    if (result && Number.isInteger(result.execution_generation)) {
+      state.executionGeneration = result.execution_generation;
+    }
+    if (result && result.status && result.status !== "rejected") state.expectSteerAck = true;
   } catch (error) {
     sysLine(`Could not send: ${errorText(error)}`);
     els.input.value = saved.text;
@@ -6787,7 +7209,10 @@ async function steer() {
     return;
   }
   state.sending = false;
-  if (!result || result.status === "rejected") {
+  const canFallback = state.sessionAuthority
+    ? Boolean(result && result.status === "rejected" && result.delivered === false)
+    : Boolean(!result || result.status === "rejected");
+  if (canFallback) {
     // The task finished in the meantime: send it as a normal message once the turn has closed.
     els.input.value = saved.text;
     state.pastes = saved.pastes;
@@ -6795,6 +7220,11 @@ async function steer() {
     autosize();
     updateComposer();
     if (!state.streaming) void send();
+    return;
+  }
+  if (!result || result.status === "rejected") {
+    // Canonical rejected without delivered === false (e.g. steer ACK timeout): do not re-submit.
+    updateComposer();
     return;
   }
   // The steer was delivered: a card waiting on the user is moot now, and the message replaces its answer. Steering
@@ -6815,7 +7245,17 @@ async function stop() {
   if (!state.liveSid) return;
   state.stoppedByUser = true;
   try {
-    await rpc("session.interrupt", { session_id: state.liveSid });
+    const interruptParams = state.sessionAuthority
+      ? {
+          session_id: state.liveSid,
+          execution_generation: Number.isInteger(state.executionGeneration) ? state.executionGeneration : 0,
+        }
+      : { session_id: state.liveSid };
+    const res = await rpc("session.interrupt", interruptParams);
+    if (res && typeof res === "object") {
+      if (Number.isInteger(res.revision)) state.revision = res.revision;
+      if (Number.isInteger(res.execution_generation)) state.executionGeneration = res.execution_generation;
+    }
   } catch (error) {
     state.stoppedByUser = false;
     sysLine(`Could not stop: ${errorText(error)}`);

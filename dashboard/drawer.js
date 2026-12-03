@@ -17,7 +17,7 @@ const HIDDEN_SOURCE_SET = new Set(HIDDEN_SOURCES);
 // Only chats the person can reply to are listed in the main list: the sources the app resumes (app.js RESUMABLE_SOURCES),
 // plus the home thread. Foreign sources (Telegram, CLI, Discord, ...) appear in the collapsible Other chats section and open read-only.
 const REPLYABLE_SOURCES = new Set(["tui"]);
-const REPLYABLE_CSV = [...REPLYABLE_SOURCES].join(",");
+const REPLYABLE_CSV = [...REPLYABLE_SOURCES, "local"].join(",");
 const HOME_TITLE = "Hermes Mini"; // app.js THREAD_TITLE
 // The label on the home row: the install's optional external home label (<meta name="home-label">, filled from
 // the plugin's settings), else the agent's own name (app.js reads the same tags). setHomeLabel keeps the two in
@@ -40,7 +40,7 @@ const SOURCE_LABELS = {
   gui: "App",
 };
 const FOREIGN_SOURCES = new Set(Object.keys(SOURCE_LABELS));
-const FOREIGN_CSV = [...FOREIGN_SOURCES].join(",");
+const FOREIGN_CSV = [...FOREIGN_SOURCES, "local"].join(",");
 const DAY_MS = 86400000;
 // The pin glyph on a pinned row (upright; the row menu's Pin item is the same mark, tilted).
 const PIN_PATHS = ["M8 3h8", "M9.5 3v7L7 13h10l-2.5-3V3", "M12 13v8"];
@@ -106,12 +106,16 @@ function svgIcon(paths, size) {
 
 export function normalize(raw) {
   const preview = String(raw.preview || "").replace(/\s+/g, " ").trim();
-  const source = raw.source || "";
+  const rawSource = raw.source || "";
+  const createdSource = raw.created_source || "";
+  const source = rawSource === "local" && createdSource ? createdSource : rawSource;
   return {
     id: raw.id || raw.session_id,
     title: String(raw.title || "").trim(),
     preview,
     source,
+    rawSource,
+    createdSource,
     readOnly: !REPLYABLE_SOURCES.has(source),
     messageCount: Number(raw.message_count || 0),
     last_active: Number(raw.last_active || raw.session_started || raw.started_at || 0),
@@ -434,22 +438,32 @@ export function createDrawer(deps) {
 
   async function refreshForeign(seq) {
     try {
-      const page = await fetchForeignPage(0);
-      if (seq !== st.seq) return;
-      const raws = (page && page.sessions) || [];
       const home = homeId();
       const seen = new Set();
       const items = [];
-      for (const item of raws.map(normalize)) {
-        if (!isForeignListed(item, home) || seen.has(item.id)) continue;
-        seen.add(item.id);
-        items.push(item);
+      let nextOffset = 0;
+      let total = Infinity;
+      let exhausted = false;
+      while (seq === st.seq && items.length < FOREIGN_PAGE_SIZE && !exhausted && nextOffset < total) {
+        const page = await fetchForeignPage(nextOffset);
+        if (seq !== st.seq) return;
+        const raws = (page && page.sessions) || [];
+        nextOffset += Math.min(raws.length, FOREIGN_PAGE_SIZE);
+        const pageTotal = page && page.total !== undefined && page.total !== null ? Number(page.total) : null;
+        if (pageTotal !== null && Number.isFinite(pageTotal)) total = pageTotal;
+        else if (raws.length < FOREIGN_PAGE_SIZE) total = nextOffset;
+        exhausted = !raws.length || raws.length < FOREIGN_PAGE_SIZE;
+        for (const item of raws.map(normalize)) {
+          if (!isForeignListed(item, home) || seen.has(item.id)) continue;
+          seen.add(item.id);
+          items.push(item);
+        }
       }
+      if (seq !== st.seq) return;
       st.foreignRows = sortForeignRows(items);
-      st.foreignNext = Math.min(raws.length, FOREIGN_PAGE_SIZE);
-      const total = page && page.total !== undefined && page.total !== null ? Number(page.total) : null;
-      st.foreignTotal = total !== null && Number.isFinite(total) ? total : (raws.length >= FOREIGN_PAGE_SIZE ? Infinity : raws.length);
-      st.foreignExhausted = raws.length < FOREIGN_PAGE_SIZE;
+      st.foreignNext = nextOffset;
+      st.foreignTotal = Number.isFinite(total) ? total : nextOffset;
+      st.foreignExhausted = exhausted;
       if (st.foreignOpen === null) {
         const current = viewedId();
         st.foreignOpen = Boolean(current && st.foreignRows.some((row) => row.id === current));
@@ -528,9 +542,29 @@ export function createDrawer(deps) {
       if (seq !== st.seq) return;
       const raws = page.sessions || [];
       const home = homeId();
-      st.rows = raws.map(normalize).filter((item) => isListed(item, home, st.appChats, viewedId()) && !item.archived);
-      st.next = raws.length; // the offset counts server rows, listed or not
+      const seen = new Set();
+      st.rows = [];
+      for (const item of raws.map(normalize)) {
+        if (!isListed(item, home, st.appChats, viewedId()) || item.archived || seen.has(item.id)) continue;
+        seen.add(item.id);
+        st.rows.push(item);
+      }
+      st.next = Math.min(raws.length, PAGE_SIZE); // cap to page size so backfilled pinned rows do not skip unpinned items
       st.total = Number(page.total) || raws.length;
+      st.exhausted = !raws.length || raws.length < PAGE_SIZE;
+      while (seq === st.seq && st.rows.length < PAGE_SIZE && !st.exhausted && st.next < st.total) {
+        const more = await fetchPage(st.next);
+        if (seq !== st.seq) return;
+        const moreRaws = (more && more.sessions) || [];
+        st.next += Math.min(moreRaws.length, PAGE_SIZE);
+        st.total = Number(more && more.total) || st.next;
+        st.exhausted = !moreRaws.length || moreRaws.length < PAGE_SIZE;
+        for (const item of moreRaws.map(normalize)) {
+          if (!isListed(item, home, st.appChats, viewedId()) || item.archived || seen.has(item.id)) continue;
+          seen.add(item.id);
+          st.rows.push(item);
+        }
+      }
       st.home = null;
       if (home && !st.rows.some((row) => row.id === home)) {
         // The home thread is normally the most recent row; when it is not on the first page, fetch just that row.
@@ -569,7 +603,7 @@ export function createDrawer(deps) {
           st.exhausted = true;
           break;
         }
-        st.next += raws.length;
+        st.next += Math.min(raws.length, PAGE_SIZE);
         for (const item of raws.map(normalize)) {
           if (!isListed(item, home, st.appChats, viewedId()) || item.archived || seen.has(item.id)) continue;
           seen.add(item.id);
@@ -694,7 +728,7 @@ export function createDrawer(deps) {
       section.append(rowEl(item));
     }
     if (st.loadingMore && st.rows.length) list.append(el("div", "list-more", "Loading…"));
-    if (st.rows.length) list.append(sentinel);
+    if (st.rows.length || (!st.exhausted && st.next < st.total)) list.append(sentinel);
     renderForeign(now);
   }
 

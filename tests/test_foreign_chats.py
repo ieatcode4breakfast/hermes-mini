@@ -267,7 +267,7 @@ const drawerApi = createDrawer({
     if (url.startsWith("/api/sessions?")) {
       const qs = new URLSearchParams(url.split("?")[1]);
       const sources = qs.get("sources") || "";
-      if (sources === "tui") {
+      if (sources === "tui" || sources === "tui,local") {
         return {
           sessions: [
             { id: "home-1", title: "Home", source: "tui", message_count: 4, last_active: 1_800_001_000 },
@@ -385,7 +385,7 @@ class ReadOnlyAppWiringTest(unittest.TestCase):
         self.assertIn("return attachReadOnly(id, meta);", fn)
         ro_fn = fn.split("async function attachReadOnly(", 1)[1]
         self.assertNotIn('rpc("session.resume"', ro_fn)
-        self.assertIn('setReadOnly(true, meta.source || "");', ro_fn)
+        self.assertIn('setReadOnly(true, meta.source === "local" ? (meta.created_source || "local") : (meta.source || ""));', ro_fn)
         self.assertIn("updateComposer();", ro_fn)
         self.assertIn("await loadHistory(", ro_fn)
 
