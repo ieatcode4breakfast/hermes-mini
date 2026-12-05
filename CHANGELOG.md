@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.7] — 2026-12-06
+
+### Changed
+
+- Chats sidebar typography (`dashboard/style.css`, `dashboard/sw.js`): **Scheduled**, **New chat**, **Search**, and read session titles now use regular font weight (`400`), while the main home chat title (`600`) and unread chats (`700`) remain bold for clear visual hierarchy.
+
 ## [0.4.6] — 2026-12-04
 
 ### Fixed

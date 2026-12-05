@@ -1134,12 +1134,13 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .drawer-new {
   display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; margin: 0; padding: 8px 12px;
   border: 0; border-radius: 14px; background: transparent; color: var(--fg); font: inherit; font-size: 16px;
-  font-weight: 500; text-align: left;
+  font-weight: 400; text-align: left;
 }
 /* The pencil icon, plain (no circle), at the end of the row. */
 .drawer-new { justify-content: space-between; }
 /* Home row, Scheduled and New chat: tighter vertically, with a gap between them. */
 .home-row-wrap .chat-row { min-height: 44px; padding-top: 5px; padding-bottom: 5px; }
+.home-row-wrap .chat-title { font-weight: 600; }
 /* New chat matches the session rows: 14px title, 32px row, 14px icon centred where the pin and
    the ⋮ sit (20px from the row edge). */
 .drawer-new { min-height: 32px; padding-top: 3px; padding-bottom: 3px; padding-right: 13px; margin-top: 6px; font-size: 15px; }
@@ -1251,7 +1252,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .chat-title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .chat-title-line svg { width: 18px; height: 18px; flex: none; color: var(--accent); } /* 18px fits inside the 44px row without growing it */
 .chat-title {
-  min-width: 0; font-size: 16px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  min-width: 0; font-size: 16px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 /* Unread chat: an accent dot inside the row, before the title, which shifts right to make room.
    Unread titles are bold. */
