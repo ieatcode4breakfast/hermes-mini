@@ -4355,8 +4355,44 @@ async def put_settings(request: Request):
 # (controls visible) rather than hiding something that might work; the server always enforces access.
 
 
+def _computer_runtime():
+    """Load ``computer_runtime.py`` by path, sharing the fixed module name the computer routes use.
+
+    Importing it only defines helpers and patches in-memory methods: it never touches the desktop
+    data directory, so a capability probe stays read-only.
+    """
+    import importlib.util
+
+    name = "hermes_mini_computer_runtime"
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    path = Path(__file__).resolve().parent.parent / "computer_runtime.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:  # noqa: BLE001 - the capability probe must never break the page
+        sys.modules.pop(name, None)
+        return None
+    return module
+
+
 def _desktop_prerequisites() -> bool:
-    """Whether Hermes Mini's opt-in Remote Computer is supported on this host (Linux)."""
+    """Whether Hermes Mini's opt-in Remote Computer is supported here: Linux with a local terminal.
+
+    Missing Xvnc/Chrome do not make it unsupported: installing them is the user's opt-in, and the
+    button that offers the install must stay visible. A probe failure keeps today's UI (visible).
+    """
+    try:
+        runtime = _computer_runtime()
+        if runtime is not None:
+            return bool(runtime.is_computer_supported())
+    except Exception:  # noqa: BLE001
+        pass
     try:
         return sys.platform.startswith("linux")
     except Exception:  # noqa: BLE001

@@ -144,7 +144,7 @@ class NotificationBellTest(unittest.TestCase):
 
     def test_a_server_no_still_hides_the_bell(self):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
-        self.assertIn("if (detail.push === false) pushBtn.hidden = true;", app)
+        self.assertIn("if (detail.push === false && pushBtn) pushBtn.hidden = true;", app)
 
 
 class DictationButtonTest(unittest.TestCase):

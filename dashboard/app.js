@@ -9195,16 +9195,18 @@ if (pushBtn) {
       }
     });
     void refreshPushState();
-    // The capability probe may still be in flight when this block runs; identity.js reports its result
-    // through this event. A definite "no" hides the bell; anything else leaves the browser check above.
-    document.addEventListener("hermes-mini-capabilities", (event) => {
-      const detail = event && event.detail ? event.detail : {};
-      if (detail.push === false) pushBtn.hidden = true;
-      if (detail.computer === false && els.screenBtn) els.screenBtn.hidden = true;
-      if (detail.dictation === false && els.micBtn && isDictationSupported()) els.micBtn.hidden = true;
-    });
   }
 }
+
+// The capability probe may still be in flight when this block runs; identity.js reports its result
+// through this event. It registers even where Web Push is unavailable, because the same verdict
+// also hides the Computer and dictation controls.
+document.addEventListener("hermes-mini-capabilities", (event) => {
+  const detail = event && event.detail ? event.detail : {};
+  if (detail.push === false && pushBtn) pushBtn.hidden = true;
+  if (detail.computer === false && els.screenBtn) els.screenBtn.hidden = true;
+  if (detail.dictation === false && els.micBtn && isDictationSupported()) els.micBtn.hidden = true;
+});
 
 // The restart pill: it stays from the click until this app has attached to the new process, so a long restart never
 // looks finished. It is its own element, so a transient toast cannot replace it.

@@ -7,8 +7,12 @@ import importlib.util
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from tests.support import DASHBOARD, load_module
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 
@@ -205,3 +209,171 @@ class ComputerKeepAliveTest(unittest.TestCase):
         self.assertIn('await ws.send_bytes(b"")', api_src)
         screen_src = (root / "dashboard" / "computer" / "screen.js").read_text(encoding="utf-8")
         self.assertIn("ws.send(new Uint8Array(0))", screen_src)
+
+
+def _scope_none():
+    """Patch the ambient terminal policy scope so the guard reads env/config deterministically."""
+    fake = types.ModuleType("tools.terminal_scope")
+    fake.TerminalPolicyRefusal = type("TerminalPolicyRefusal", (dict,), {})
+    fake.get_terminal_scope = lambda: None
+    fake.terminal_env = lambda name, default="": os.environ.get(name, default)
+    return mock.patch.dict(sys.modules, {"tools.terminal_scope": fake})
+
+
+def _js_depth_at(text: str, stop: int) -> int:
+    """Brace nesting at *stop*, skipping strings, template literals and comments."""
+    depth = 0
+    i = 0
+    quote = ""
+    while i < stop:
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"'`":
+            quote = ch
+            i += 1
+            continue
+        if ch == "/" and text.startswith("//", i):
+            newline = text.find("\n", i)
+            i = stop if newline < 0 else min(newline + 1, stop)
+            continue
+        if ch == "/" and text.startswith("/*", i):
+            close = text.find("*/", i)
+            i = stop if close < 0 else close + 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        i += 1
+    return depth
+
+
+class ComputerSupportGateTest(unittest.TestCase):
+    """The Computer control follows the host environment, never whether the packages are installed."""
+
+    def setUp(self):
+        self.rt = _load_runtime()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        env_patch = mock.patch.dict(os.environ, {"HERMES_HOME": str(self.home)}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        old_terminal_env = os.environ.pop("TERMINAL_ENV", None)
+        self.addCleanup(lambda: os.environ.__setitem__("TERMINAL_ENV", old_terminal_env)
+                        if old_terminal_env is not None else None)
+
+    def _supported(self) -> bool:
+        return self.rt.MiniComputer(data_dir=self.home / "state").is_supported()
+
+    def test_linux_local_backend_is_supported_without_desktop_packages(self):
+        with mock.patch.object(sys, "platform", "linux"), _scope_none(), \
+                mock.patch.object(self.rt.shutil, "which", return_value=None), \
+                mock.patch.object(self.rt, "_find_chrome_bin", return_value=None):
+            comp = self.rt.MiniComputer(data_dir=self.home / "state")
+            self.assertTrue(self.rt.is_computer_supported())
+            self.assertTrue(comp.is_supported())
+            self.assertFalse(comp.is_installed())
+            self.assertTrue(self.rt.missing_packages())
+
+    def test_linux_remote_env_backend_is_unsupported(self):
+        for backend in ("docker", "ssh", "modal", "daytona", "singularity"):
+            with self.subTest(backend=backend):
+                with mock.patch.object(sys, "platform", "linux"), _scope_none(), \
+                        mock.patch.dict(os.environ, {"TERMINAL_ENV": backend}, clear=False):
+                    self.assertFalse(self.rt.is_computer_supported())
+                    self.assertFalse(self._supported())
+
+    def test_linux_remote_config_backend_is_unsupported(self):
+        cfg = self.home / "config.yaml"
+        cfg.write_text("terminal:\n  backend: ssh\n", encoding="utf-8")
+        with mock.patch.object(sys, "platform", "linux"), _scope_none():
+            self.assertFalse(self.rt.is_computer_supported())
+            self.assertFalse(self._supported())
+        cfg.write_text("terminal:\n  backend: local\n", encoding="utf-8")
+        with mock.patch.object(sys, "platform", "linux"), _scope_none():
+            self.assertTrue(self.rt.is_computer_supported())
+            self.assertTrue(self._supported())
+
+    def test_non_linux_hosts_are_unsupported(self):
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform):
+                with mock.patch.object(sys, "platform", platform), _scope_none():
+                    self.assertFalse(self.rt.is_computer_supported())
+                    self.assertFalse(self._supported())
+
+
+def _has_fastapi() -> bool:
+    try:
+        import fastapi  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class DesktopPrerequisitesTest(unittest.TestCase):
+    """``/capabilities``, ``/status`` and the instructions must share the runtime's environment check."""
+
+    def setUp(self):
+        if not _has_fastapi():
+            self.skipTest("FastAPI is not installed in this environment")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        env_patch = mock.patch.dict(os.environ, {"HERMES_HOME": str(self.home)}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        old_terminal_env = os.environ.pop("TERMINAL_ENV", None)
+        self.addCleanup(lambda: os.environ.__setitem__("TERMINAL_ENV", old_terminal_env)
+                        if old_terminal_env is not None else None)
+        self.api = load_module("hermes_dashboard_plugin_hermes-mini_gate", DASHBOARD / "plugin_api.py")
+
+    def test_prerequisites_true_on_linux_local_without_desktop_packages(self):
+        with mock.patch.object(sys, "platform", "linux"), _scope_none(), \
+                mock.patch("shutil.which", return_value=None):
+            self.assertTrue(self.api._desktop_prerequisites())
+
+    def test_prerequisites_false_with_remote_env_backend(self):
+        with mock.patch.object(sys, "platform", "linux"), _scope_none(), \
+                mock.patch.dict(os.environ, {"TERMINAL_ENV": "docker"}, clear=False):
+            self.assertFalse(self.api._desktop_prerequisites())
+
+    def test_prerequisites_false_off_linux(self):
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform):
+                with mock.patch.object(sys, "platform", platform), _scope_none():
+                    self.assertFalse(self.api._desktop_prerequisites())
+
+
+class ComputerCapabilityListenerTest(unittest.TestCase):
+    """The listener must exist in every browser, not only where Web Push is available.
+
+    A static structural check: this suite has no DOM harness for app.js, so the brace depth at the
+    registration proves it sits at module scope rather than inside the ``if (pushBtn)`` gate.
+    """
+
+    def setUp(self):
+        self.app = (PLUGIN_DIR / "dashboard/app.js").read_text(encoding="utf-8")
+        self.marker = 'document.addEventListener("hermes-mini-capabilities"'
+
+    def test_listener_registers_outside_the_web_push_gate(self):
+        self.assertEqual(self.app.count(self.marker), 1)
+        offset = self.app.index(self.marker)
+        self.assertLess(self.app.index("if (pushBtn) {"), offset)
+        self.assertEqual(_js_depth_at(self.app, offset), 0)
+
+    def test_listener_hides_the_computer_without_web_push(self):
+        offset = self.app.index(self.marker)
+        body = self.app[offset:self.app.index("});", offset)]
+        self.assertIn("detail.push === false && pushBtn", body)
+        self.assertIn("detail.computer === false && els.screenBtn", body)
+        self.assertIn("els.screenBtn.hidden = true", body)
+        self.assertIn("detail.dictation === false && els.micBtn", body)

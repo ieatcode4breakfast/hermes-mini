@@ -623,6 +623,18 @@ def _load_computer_runtime():
 
 
 def _is_local_terminal_backend() -> bool:
+    """Whether the active terminal backend runs commands on this host.
+
+    The Computer runtime owns the one implementation; the inline checks below stay as a fallback
+    for an install whose ``computer_runtime.py`` cannot be loaded.
+    """
+    try:
+        rt = _load_computer_runtime()
+        if rt is not None:
+            return bool(rt.is_local_terminal_backend())
+    except Exception:  # noqa: BLE001 - fall back to the inline checks below
+        pass
+
     try:
         from tools.terminal_scope import TerminalPolicyRefusal, get_terminal_scope, terminal_env
 

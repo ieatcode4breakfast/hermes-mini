@@ -60,6 +60,73 @@ def _find_chrome_bin() -> str | None:
     return None
 
 
+def is_local_terminal_backend() -> bool:
+    """Whether the active terminal backend runs commands on this host (not docker/ssh/modal...).
+
+    Same order as the hook package: terminal policy scope, then TERMINAL_ENV, then Hermes' raw
+    config, then ``$HERMES_HOME/config.yaml``. Unset or ``"local"`` is local. Strictly read-only:
+    it never creates the data directory or any file.
+    """
+    try:
+        from tools.terminal_scope import TerminalPolicyRefusal, get_terminal_scope, terminal_env
+
+        scope = get_terminal_scope()
+        if isinstance(scope, TerminalPolicyRefusal):
+            return False
+        if scope is not None:
+            backend = str(terminal_env("TERMINAL_ENV", "local") or "local").strip().lower()
+            return backend in ("", "local")
+    except Exception:  # noqa: BLE001 - fall back cleanly outside a full hermes runtime
+        pass
+
+    env_backend = os.environ.get("TERMINAL_ENV", "").strip().lower()
+    if env_backend:
+        return env_backend == "local"
+
+    try:
+        from hermes_cli.config import read_raw_config
+
+        raw_cfg = read_raw_config()
+        if isinstance(raw_cfg, dict):
+            term = raw_cfg.get("terminal")
+            if isinstance(term, dict):
+                cfg_backend = str(term.get("backend") or "").strip().lower()
+                if cfg_backend:
+                    return cfg_backend == "local"
+            return True
+    except Exception:  # noqa: BLE001 - fall back to the direct config.yaml read
+        pass
+
+    try:
+        cfg_path = _hermes_home() / "config.yaml"
+        if cfg_path.is_file():
+            import yaml
+
+            raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cfg, dict):
+                term = raw_cfg.get("terminal")
+                if isinstance(term, dict):
+                    cfg_backend = str(term.get("backend") or "").strip().lower()
+                    if cfg_backend:
+                        return cfg_backend == "local"
+    except Exception:  # noqa: BLE001 - a missing or unreadable config is not a remote backend
+        pass
+
+    return True
+
+
+def is_computer_supported() -> bool:
+    """Linux with a local terminal backend, whether or not Xvnc and Chrome are installed yet.
+
+    Missing packages must not hide the button: installing them is the user's opt-in, and the
+    install prompt is reached through that same button.
+    """
+    try:
+        return sys.platform.startswith("linux") and is_local_terminal_backend()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _is_port_open(port: int, host: str = "127.0.0.1") -> bool:
     try:
         with socket.create_connection((host, port), timeout=0.35):
@@ -174,7 +241,7 @@ class MiniComputer:
     # ---------- Support & Status ----------
 
     def is_supported(self) -> bool:
-        return sys.platform.startswith("linux")
+        return is_computer_supported()
 
     def is_installed(self) -> bool:
         return bool(shutil.which("Xvnc") and _find_chrome_bin())
@@ -302,7 +369,10 @@ class MiniComputer:
 
     def _start_sync(self) -> dict[str, Any]:
         if not self.is_supported():
-            raise RuntimeError("Mini Computer is only supported on Linux hosts.")
+            raise RuntimeError(
+                "Mini Computer is supported only on Linux hosts with a local terminal backend "
+                "(remote backends such as docker or ssh cannot show their desktop here)."
+            )
         xvnc_bin = shutil.which("Xvnc")
         chrome_bin = _find_chrome_bin()
         if not xvnc_bin or not chrome_bin:
