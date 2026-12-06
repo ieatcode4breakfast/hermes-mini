@@ -199,6 +199,7 @@ export function createBotScreen(deps) {
   const imagePick = $("bsImagePick");
 
   let openFlag = false;
+  let autoStartOnOpen = false;
   let phase = "loading"; // loading | connecting | attaching | live | stopped | unavailable | error
   // The picture comes first: the title and the control row stay hidden until a desktop image is on
   // screen, then fade in. Stopped, unavailable and error states show them at once, since Start/Refresh live there.
@@ -855,7 +856,8 @@ export function createBotScreen(deps) {
       return;
     }
     clearSetupPoll();
-    const shouldAutoStart = wasSetup && !status.running;
+    const shouldAutoStart = (wasSetup || autoStartOnOpen) && !status.running;
+    autoStartOnOpen = false;
     setupRequested = false;
     if (shouldAutoStart) {
       void startScreen();
@@ -1260,6 +1262,7 @@ export function createBotScreen(deps) {
     if (openFlag) return Promise.resolve();
     if (closeBack) return closeBack.then(openScreen);
     openFlag = true;
+    autoStartOnOpen = true;
     generation += 1;
     attachSeq += 1;
     phase = "loading";
@@ -1346,6 +1349,7 @@ export function createBotScreen(deps) {
   function closeScreen({ viaPop = false } = {}) {
     if (!openFlag) return closeBack || Promise.resolve();
     openFlag = false;
+    autoStartOnOpen = false;
     generation += 1;
     attachSeq += 1;
     statusSeq += 1;

@@ -30,8 +30,14 @@ def failure_text(text):
     return "The assistant could not finish this reply. Wait a moment and send your message again. If it keeps happening, the person who manages this setup needs to check it."
 
 
+_ACTIVITY_DIRECTIVE_RE = re.compile(r"\[\[mini:(?:activity|task)\s+.+?\]\](?:\r?\n)?", re.IGNORECASE | re.DOTALL)
+
+
 def display_text(text, *, notice=False):
-    value = str(text or "").strip()
+    raw = str(text or "")
+    if "[[mini:" in raw.lower():
+        raw = _ACTIVITY_DIRECTIVE_RE.sub("", raw)
+    value = raw.strip()
     if re.fullmatch(INTERRUPT, value):
         return ""
     if notice and re.search(NOTICE, value, re.I):

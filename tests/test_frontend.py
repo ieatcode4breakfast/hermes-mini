@@ -2231,7 +2231,8 @@ import {{ createInlineStream }} from {inline_uri!r};
 // 1. Computer tool detection
 assert.equal(isComputerToolCall("computer_use", {{}}), true);
 assert.equal(isComputerToolCall("computer", {{}}), true);
-assert.equal(isComputerToolCall("browser_navigate", {{}}), true);
+assert.equal(isComputerToolCall("browser_exec", {{}}), false);
+assert.equal(isComputerToolCall("terminal", {{ command: "node /tmp/browser_cli.mjs open https://example.com" }}), true);
 assert.equal(isComputerToolCall("terminal", {{ command: "vpc click 10 10" }}), true);
 assert.equal(isComputerToolCall("run_command", {{ command: "DISPLAY=:99 xdotool key Return" }}), true);
 assert.equal(isComputerToolCall("terminal", {{ command: "agent-browser open https://example.com" }}), true);
@@ -2327,12 +2328,12 @@ const act = createActivity({{
 fullOpen = true;
 act.startTurn("t1");
 act.ensureActiveTree({{ turnId: "t1" }});
-act.onToolStart("browser_navigate", {{ url: "https://example.com" }}, "Opening");
+act.onToolStart("terminal", {{ command: "node browser_cli.mjs open https://example.com" }}, "Opening");
 assert.equal(mountedEl, null);
 
 // When full computer is closed, mount below stepsEl
 fullOpen = false;
-act.onToolStart("browser_click", {{}}, "Clicking");
+act.onToolStart("terminal", {{ command: "node browser_cli.mjs click 1" }}, "Clicking");
 assert.ok(mountedEl);
 assert.equal(mountedEl.className, "activity-inline-screen-wrap");
 assert.equal(act._debugActive().bodyEl.children.indexOf(mountedEl) > act._debugActive().bodyEl.children.indexOf(act._debugActive().stepsEl), true);
@@ -2497,7 +2498,7 @@ const act = createActivity({{
 }});
 
 act.ensureActiveTree({{ turnId: "t1", label: "Opening…" }});
-act.onToolStart("browser_navigate", {{ url: "https://example.com" }}, "Looking at a webpage…");
+act.onToolStart("terminal", {{ command: "node browser_cli.mjs open https://example.com" }}, "Looking at a webpage…");
 assert.equal(mountCount, 1);
 
 // User opens full Computer view -> inline stream hides, but activity remembers computer was used

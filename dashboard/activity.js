@@ -2,7 +2,6 @@
 // a collapsible outline above each reply (starting a fresh tree after any interim message).
 
 const ACTIVITY_API = "/api/plugins/hermes-mini/activity";
-const NARRATE_API = "/api/plugins/hermes-mini/narrate";
 const SETTLE_MS = 700;
 const MIN_GAP_MS = 1800;
 const QUIET_POLL_MS = 25000;
@@ -33,7 +32,7 @@ const COMPUTER_TERMINAL_RE = /\b(?:vpc|xdotool|agent-browser|cua-driver|bot_desk
 export function isComputerToolCall(name, args) {
   const rawName = String(name || "").trim().toLowerCase();
   if (!rawName) return false;
-  if (rawName === "computer_use" || rawName === "computer" || rawName.startsWith("browser_")) {
+  if (rawName === "computer_use" || rawName === "computer") {
     return true;
   }
   if (rawName === "terminal" || rawName === "run_command") {
@@ -404,9 +403,13 @@ export function extractToolUrls(payload) {
     }
   } else if (name === "browser_navigate" || name === "browser_open") {
     candidates.push(args.url, ...(Array.isArray(args.urls) ? args.urls : []), result.url);
-  } else if (name === "terminal") {
-    if (typeof args.command === "string") {
-      candidates.push(...extractFetchUrlsFromText(args.command));
+  } else if (name === "terminal" || name === "run_command") {
+    const cmdText = typeof args.command === "string" ? args.command : (typeof args.cmd === "string" ? args.cmd : "");
+    if (cmdText) {
+      candidates.push(...extractFetchUrlsFromText(cmdText));
+      for (const m of cmdText.matchAll(/(?:browser_cli\.mjs|hermes-mini-browser|mini-browser)\s+(?:open|new)\s+["']?(https?:\/\/[^\s"'`]+)/gi)) {
+        candidates.push(m[1]);
+      }
     }
   } else if (name === "execute_code") {
     if (typeof args.code === "string") {
@@ -1079,6 +1082,7 @@ export function createActivity(deps = {}) {
       stopReason,
       collapsed: record.status === "done" || (record.status === "stopped" && !showStoppedNote),
       showStoppedNote,
+      hasDirectiveSteps: Boolean(steps.length > 0 || (record.title && record.title !== "Working on your request")),
       startedAt: Number(record.started_at) || 0,
       endedAt: Number(record.ended_at) || 0,
       anchorBeforeId: record.anchor_before_id || null,
@@ -1090,6 +1094,7 @@ export function createActivity(deps = {}) {
       activeTools: 0,
       dirty: false,
       needsHeartbeat: false,
+      allowFallback: false,
       inflight: false,
       timer: 0,
       lastCompletedAt: 0,
@@ -1110,6 +1115,7 @@ export function createActivity(deps = {}) {
 
   function scheduleCheck(tree, baseDelay = SETTLE_MS) {
     if (!tree || tree.status !== "running" || active !== tree) return;
+    if (tree.hasDirectiveSteps || tree.allowFallback === false) return;
     clearTimer(tree);
     if (isHidden()) return;
     const gapWait = tree.lastCompletedAt > 0
@@ -1189,80 +1195,102 @@ export function createActivity(deps = {}) {
     return `Still working (${mins}m ${Math.floor((Date.now() / 1000) % 60)}s)`;
   }
 
-  async function requestTreeStep(tree, { force = false } = {}) {
-    if (!api || active !== tree || tree.status !== "running" || tree.inflight) return;
-    const events = tree.events.slice(-MAX_EVENTS);
-    if (tree.thinking) events.push({ kind: "thinking", text: tree.thinking.slice(-400) });
-    if (!events.length && !force) {
-      tree.dirty = false;
-      scheduleCheck(tree, QUIET_POLL_MS);
-      return;
+  const FALLBACK_TOOL_LABELS = [
+    ["ibkr_", "Checking your brokerage account"],
+    ["actual_", "Looking at your budget"],
+    ["gog_gmail", "Reading your email"],
+    ["gog_calendar", "Checking your calendar"],
+    ["gog_drive", "Opening your Google files"],
+    ["gog_docs", "Opening your Google files"],
+    ["gog_sheets", "Opening your Google files"],
+    ["gog_slides", "Opening your Google files"],
+    ["web_search", "Searching the web"],
+    ["x_search", "Searching the web"],
+    ["web_extract", "Reading a webpage"],
+    ["web_fetch", "Reading a webpage"],
+    ["browser_", "Looking at a webpage"],
+    ["read_file", "Reading a file"],
+    ["write_file", "Updating a file"],
+    ["patch", "Updating a file"],
+    ["skill_view", "Reading a skill"],
+    ["skills_list", "Looking through your skills"],
+    ["skill_manage", "Updating skills"],
+    ["search_files", "Looking through your files"],
+    ["hindsight_", "Remembering what we talked about"],
+    ["delegate_task", "Running a helper task"],
+    ["session_search", "Looking through past chats"],
+    ["vision_analyze", "Looking at an image"],
+    ["image_generate", "Making an image"],
+    ["cronjob_manage", "Checking your schedules"],
+    ["notion", "Checking Notion"],
+    ["memory", "Keeping track of this"],
+    ["todo_", "Keeping track of this"],
+    ["run_command", "Running a command"],
+    ["terminal", "Running a command"],
+  ];
+
+  function fallbackStepFromEvents(tree) {
+    const events = Array.isArray(tree.events) ? tree.events : [];
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i];
+      if (!ev || typeof ev !== "object") continue;
+      if (ev.kind === "tool") {
+        let label = cleanPlaceholder(ev.label || "");
+        if (!label) {
+          const lower = String(ev.name || "").toLowerCase();
+          for (const [prefix, text] of FALLBACK_TOOL_LABELS) {
+            if (lower.startsWith(prefix)) {
+              label = text;
+              break;
+            }
+          }
+        }
+        if (!label) label = "Working on a step";
+        if (ev.status === "done" && tree.steps.some((s) => normStepKey(s) === normStepKey(label))) continue;
+        return label;
+      }
+      if (ev.kind === "thinking") return "Thinking through the next step";
     }
-    const elapsedSec = Math.max(0, Math.round((perfNow() - (tree.lastStepAt || perfNow())) / 1000));
-    const callToken = tree.token;
-    tree.inflight = true;
+    if (tree.thinking) return "Thinking through the next step";
+    return cleanPlaceholder(tree.placeholder || "");
+  }
+
+  async function requestTreeStep(tree, { force = false } = {}) {
+    if (active !== tree || tree.status !== "running") return;
     tree.dirty = false;
-    let addedStep = false;
-    let requestFailed = false;
-    try {
-      const stick = nearBottom();
-      const data = await api(NARRATE_API, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({
-          mode: "tree",
-          request: String(getRequestFor(tree.sid)).slice(0, 300),
-          title: tree.title || "",
-          previous: tree.steps.slice(-MAX_PREVIOUS),
-          events: events.length ? events : [{ kind: "thinking", text: "Continuing current task" }],
-          force: Boolean(force),
-          elapsed_s: elapsedSec,
-        }),
-      });
-      if (callToken !== tree.token || active !== tree || tree.status !== "running") return;
-      tree.lastCompletedAt = perfNow();
-      let changed = false;
-      const newTitle = typeof data?.title === "string" ? cleanPlaceholder(data.title) : "";
-      if (!tree.title && newTitle) {
-        tree.title = newTitle;
+    const stick = nearBottom();
+    let changed = false;
+
+    // When the agent is already emitting inline activity directives, don't inject generic tool labels.
+    if (!tree.hasDirectiveSteps) {
+      const step = fallbackStepFromEvents(tree);
+      if (step && pushStep(tree, step)) {
+        if (!tree.title) tree.title = "Working on your request";
         changed = true;
       }
-      const newStep = typeof data?.step === "string" ? data.step : "";
-      if (pushStep(tree, newStep)) {
+    }
+
+    if (!changed && force) {
+      if (pushStep(tree, fallbackHeartbeatStep(tree))) {
+        if (!tree.title) tree.title = "Working on your request";
         changed = true;
-        addedStep = true;
-      } else if (force && pushStep(tree, fallbackHeartbeatStep(tree))) {
-        changed = true;
-        addedStep = true;
-      } else {
-        const flushedImgs = flushPendingImagesToCurrentStep(tree);
-        const flushedUrls = flushPendingUrlsToCurrentStep(tree);
-        if (flushedImgs || flushedUrls) changed = true;
       }
-      if (changed) {
-        renderTreeDOM(tree);
-        if (stick) scrollToBottom(true);
-        void saveTree(tree);
-      }
-    } catch {
-      requestFailed = true;
-      if (isHidden() && callToken === tree.token && active === tree && tree.status === "running") {
-        tree.dirty = true;
-      } else if (force && callToken === tree.token && active === tree && tree.status === "running" && !addedStep) {
-        if (pushStep(tree, fallbackHeartbeatStep(tree))) {
-          renderTreeDOM(tree);
-          void saveTree(tree);
-        }
-      }
-    } finally {
-      if (callToken === tree.token) {
-        tree.inflight = false;
-        tree.lastCompletedAt = perfNow();
-        if (active === tree && tree.status === "running") {
-          if (requestFailed && isHidden()) tree.dirty = true;
-          scheduleCheck(tree, tree.dirty ? SETTLE_MS : QUIET_POLL_MS);
-        }
-      }
+    }
+
+    if (!changed) {
+      const flushedImgs = flushPendingImagesToCurrentStep(tree);
+      const flushedUrls = flushPendingUrlsToCurrentStep(tree);
+      if (flushedImgs || flushedUrls) changed = true;
+    }
+
+    tree.lastCompletedAt = perfNow();
+    if (changed) {
+      renderTreeDOM(tree);
+      if (stick) scrollToBottom(true);
+      void saveTree(tree);
+    }
+    if (active === tree && tree.status === "running") {
+      scheduleCheck(tree, QUIET_POLL_MS);
     }
   }
 
@@ -1275,8 +1303,9 @@ export function createActivity(deps = {}) {
     };
   }
 
-  function ensureActiveTree({ insertBefore = null, afterEl = null, turnId = null, label = "", sid = null } = {}) {
+  function ensureActiveTree({ insertBefore = null, afterEl = null, turnId = null, label = "", sid = null, allowFallback = false } = {}) {
     if (active && active.status === "running") {
+      if (allowFallback) active.allowFallback = true;
       if (label) startPlaceholder(label);
       return active;
     }
@@ -1312,6 +1341,7 @@ export function createActivity(deps = {}) {
       activeTools: 0,
       dirty: false,
       needsHeartbeat: false,
+      allowFallback: Boolean(allowFallback),
       inflight: false,
       timer: 0,
       lastCompletedAt: 0,
@@ -1399,6 +1429,7 @@ export function createActivity(deps = {}) {
     active.events.push({
       kind: "tool",
       name: String(name || ""),
+      label: String(label || ""),
       args: safeArgs(args),
       status: "running",
     });
@@ -1411,6 +1442,19 @@ export function createActivity(deps = {}) {
   function onToolComplete(name, args, summary = "", payload = null) {
     if (!active || active.status !== "running") return;
     recordToolArtifacts(buildArtifactPayload(name, args, payload));
+    if ((active.hasDirectiveSteps || active.allowFallback === false) && active.steps.length) {
+      const tree = active;
+      const tok = tree.token;
+      setTimeout(() => {
+        if (active !== tree || tree.status !== "running" || tree.token !== tok) return;
+        const fImg = flushPendingImagesToCurrentStep(tree);
+        const fUrl = flushPendingUrlsToCurrentStep(tree);
+        if (fImg || fUrl) {
+          renderTreeDOM(tree);
+          void saveTree(tree);
+        }
+      }, 350);
+    }
     active.events.push({
       kind: "tool",
       name: String(name || ""),
@@ -1446,15 +1490,48 @@ export function createActivity(deps = {}) {
     return true;
   }
 
+  function onDirective({ title = "", step = "" } = {}) {
+    if (!active || active.status !== "running") return false;
+    let changed = false;
+    const cleanTitle = typeof title === "string" ? cleanPlaceholder(title) : "";
+    if (cleanTitle) {
+      active.title = cleanTitle;
+      changed = true;
+    }
+    const cleanStep = typeof step === "string" ? cleanPlaceholder(step) : "";
+    if (cleanStep) {
+      if (active.steps.length > 0) {
+        const fImg = flushPendingImagesToCurrentStep(active);
+        const fUrl = flushPendingUrlsToCurrentStep(active);
+        if (fImg || fUrl) changed = true;
+      }
+      if (pushStep(active, cleanStep)) {
+        changed = true;
+      }
+    }
+    if (cleanTitle || cleanStep) {
+      active.hasDirectiveSteps = true;
+      clearTimer(active);
+    }
+    if (changed) {
+      active.dirty = false;
+      renderTreeDOM(active);
+      void saveTree(active);
+    }
+    return changed;
+  }
+
   function onInterimNote(rawText) {
     if (!active || active.status !== "running") return false;
     const collapsed = String(rawText || "").replace(/\s+/g, " ").trim();
     if (!collapsed) return false;
-    const clipped = collapsed.length > 260 ? collapsed.slice(0, 257).trimEnd() + "…" : collapsed;
-    active.events.push({ kind: "interim", text: clipped });
-    if (active.events.length > MAX_EVENTS * 3) active.events = active.events.slice(-MAX_EVENTS * 2);
-    active.dirty = true;
-    scheduleCheck(active, SETTLE_MS);
+    const clipped = collapsed.length > 110 ? collapsed.slice(0, 107).trimEnd() + "…" : collapsed;
+    if (pushStep(active, clipped)) {
+      active.hasDirectiveSteps = true;
+      clearTimer(active);
+      renderTreeDOM(active);
+      void saveTree(active);
+    }
     return true;
   }
 
@@ -1467,8 +1544,20 @@ export function createActivity(deps = {}) {
     tree.token += 1;
     tree.inflight = false;
 
-    if (!tree.steps.length && (tree.pendingImages.length || tree.pendingUrls.length) && tree.placeholder) {
-      pushStep(tree, tree.placeholder);
+    if (!tree.steps.length && (tree.pendingImages.length || tree.pendingUrls.length)) {
+      if (tree.placeholder) {
+        pushStep(tree, tree.placeholder);
+      } else {
+        const hasImgs = tree.pendingImages.length > 0;
+        const hasUrls = tree.pendingUrls.length > 0;
+        const stepLabel = hasImgs && hasUrls
+          ? "Checked links & images"
+          : (hasImgs ? "Checked images" : "Checked links");
+        pushStep(tree, stepLabel);
+        if (!tree.title) {
+          tree.title = hasImgs && hasUrls ? "Links & images" : (hasImgs ? "Images" : "Links");
+        }
+      }
     } else {
       flushPendingImagesToCurrentStep(tree);
       flushPendingUrlsToCurrentStep(tree);
@@ -1562,7 +1651,21 @@ export function createActivity(deps = {}) {
     tree.token += 1;
     tree.inflight = false;
 
-    if (!tree.steps.length && tree.placeholder) {
+    if (!tree.steps.length && (tree.pendingImages.length || tree.pendingUrls.length)) {
+      if (tree.placeholder) {
+        pushStep(tree, tree.placeholder);
+      } else {
+        const hasImgs = tree.pendingImages.length > 0;
+        const hasUrls = tree.pendingUrls.length > 0;
+        const stepLabel = hasImgs && hasUrls
+          ? "Checked links & images"
+          : (hasImgs ? "Checked images" : "Checked links");
+        pushStep(tree, stepLabel);
+        if (!tree.title) {
+          tree.title = hasImgs && hasUrls ? "Links & images" : (hasImgs ? "Images" : "Links");
+        }
+      }
+    } else if (!tree.steps.length && tree.placeholder) {
       pushStep(tree, tree.placeholder);
     } else {
       flushPendingImagesToCurrentStep(tree);
@@ -1808,6 +1911,7 @@ export function createActivity(deps = {}) {
     onToolComplete,
     onThinking,
     onStatusLine,
+    onDirective,
     onInterimNote,
     finalizeActiveForBubble,
     attachBubbleAnchor,

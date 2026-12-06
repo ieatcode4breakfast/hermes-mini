@@ -48,6 +48,17 @@ class TurnSegmentsTest(unittest.TestCase):
         self.assertIn("closeTurnRow(turn);", seal)
         self.assertNotIn("hideNarration", seal)  # the narration line carries on in the next row
 
+    def test_interim_opening_bubble_renders_before_applying_directives(self):
+        interim = case(self.app, "message.interim")
+        self.assertIn("const hadActiveTree = activity.hasActiveTree();", interim)
+        # When an opening bubble started before the tree, message.interim updates its full text before sealing.
+        self.assertIn("state.turn.text = text;", interim)
+        # Opening bubble seals before directives open a new tracker at the end of the opening path.
+        seal_idx = interim.rfind("sealSegment();")
+        apply_idx = interim.rfind("applyActivityDirectives(interimParsed.directives);")
+        self.assertGreater(seal_idx, 0)
+        self.assertGreater(apply_idx, seal_idx)
+
 
 if __name__ == "__main__":
     unittest.main()

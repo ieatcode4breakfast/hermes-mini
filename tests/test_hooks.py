@@ -325,7 +325,7 @@ class RegistrationTest(HookTestCase):
         for hook in ("pre_tool_call", "pre_approval_request", "on_human_input_request",
                      "post_llm_call", "pre_llm_call", "transform_tool_result"):
             self.assertIn(hook, calls)
-        self.assertIn("aux:hermes_mini_narration", calls)
+        self.assertNotIn("aux:hermes_mini_narration", calls)
         self.assertIn("platform", calls)
 
 
@@ -632,3 +632,44 @@ class PersistenceHooksTest(DisposableHome):
         )
         self.assertEqual(blocked["action"], "block")
         self.assertEqual(self.opens, self.closes)
+
+
+class LocalTerminalBackendGuardTest(HookTestCase):
+    def test_terminal_env_blocks_remote_backends_and_allows_local(self):
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"TERMINAL_ENV": "ssh"}, clear=False):
+            self.assertFalse(self.hooks._is_local_terminal_backend())
+        with mock.patch.dict(os.environ, {"TERMINAL_ENV": "docker"}, clear=False):
+            self.assertFalse(self.hooks._is_local_terminal_backend())
+        with mock.patch.dict(os.environ, {"TERMINAL_ENV": "local"}, clear=False):
+            self.assertTrue(self.hooks._is_local_terminal_backend())
+
+    def test_config_yaml_remote_backend_disables_local_guard(self):
+        import os
+        from unittest import mock
+
+        (self.home / "config.yaml").write_text("terminal:\n  backend: docker\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != "TERMINAL_ENV"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertFalse(self.hooks._is_local_terminal_backend())
+
+        (self.home / "config.yaml").write_text("terminal:\n  backend: local\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(self.hooks._is_local_terminal_backend())
+
+    def test_refusal_scope_fails_closed(self):
+        import types
+        from unittest import mock
+
+        class FakeRefusal(dict):
+            pass
+
+        fake_scope_mod = types.ModuleType("tools.terminal_scope")
+        fake_scope_mod.TerminalPolicyRefusal = FakeRefusal
+        fake_scope_mod.get_terminal_scope = lambda: FakeRefusal()
+        fake_scope_mod.terminal_env = lambda name, default="": "local"
+
+        with mock.patch.dict(sys.modules, {"tools.terminal_scope": fake_scope_mod}):
+            self.assertFalse(self.hooks._is_local_terminal_backend())

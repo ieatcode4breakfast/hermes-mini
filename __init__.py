@@ -15,6 +15,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import os
 import re
 import sys
 import threading
@@ -149,6 +150,13 @@ _DEFAULT_APP_INSTRUCTIONS += (
     "asks about using another Hermes interface. For a failed reply, explain what failed "
     "briefly in ordinary language; suggest sending the message again or starting a new "
     "chat from the menu when appropriate. Do not volunteer configuration or repair commands."
+    "\n[ACTIVITY TRACKER] Whenever you use tools or do multi-step work, update the live activity tracker "
+    "by emitting a brief plain-English tag on its own line right before calling tools: "
+    "[[mini:task <4-8 word overall task title>]] once at the start, and "
+    "[[mini:activity <5-12 words, present continuous, no tool names, paths, or jargon>]] at the start "
+    "AND each time you move to a new phase or subject (for example, moving from researching facts to "
+    "finding photos, inspecting images, or verifying links). Never emit a repeat or retry tag for the "
+    "same step. The app strips these tags from your reply and displays them in the live activity tracker."
 )
 
 # The app's system-prompt section: what this surface is, how jobs are pointed, what it can show,
@@ -180,7 +188,7 @@ full Markdown, inline pictures, and file cards work natively here.
 - Photos and files can be attached; voice messages are transcribed by Hermes' speech-to-text.
 - Approvals and clarifying questions appear as cards there, and push to their phone.
 - If they enabled the bell, they get a push when a reply finishes.
-- A short live narration runs while you work, and they can steer with another message.
+- A live activity tracker shows your progress while you work, and they can steer with another message.
 - They keep a to-do list in the app. When the to-do list comes up, check the in-app list
   first, not `todo_list` (your own working plan).
 - An optional Computer pane shows your desktop when the operator installed it.
@@ -226,7 +234,13 @@ _APP_STYLE_PROMPT = """## Talking here
 
 Answer the way a clear, plain-speaking person would: the point first, then why it matters, then
 what to do. One idea per sentence, short paragraphs. No filler, no recap of their question, and
-no narrating your steps.
+no narrating your steps in your visible reply.
+- Live activity updates: When using tools or doing multi-step work, emit a brief plain-English tag
+  on its own line ONLY when moving to a genuinely new milestone or subject:
+  `[[mini:activity <5-12 words, present continuous, no tool names, paths, or jargon>]]` (and
+  optionally `[[mini:task <4-8 word overall task title>]]` once at the start). Never emit a repeat
+  or retry tag for the same step. Hermes Mini strips these tags from your reply and shows them in
+  the live activity tracker.
 - Talk about what the person sees and what it means for them, not how it is built. Assume they
   do not read code or paths. Do not bring up code, commands, file paths, settings, error messages,
   tool or service names, servers, models, or implementation details on your own, and do not offer
@@ -380,7 +394,8 @@ def _post_llm_call(*args: Any, **kwargs: Any) -> None:
                 tc = last.get("tool_calls")
                 if tc and str(tc) not in ("", "[]"):
                     return None
-        response = kw.get("assistant_response")
+        raw_response = kw.get("assistant_response")
+        response = mini_core.strip_activity_directives(raw_response).strip() if raw_response else ""
         if not response or _is_silence(response):
             return None
         chat = _app_chat(kw.get("session_id"), kw.get("task_id"))
@@ -621,21 +636,76 @@ def _load_computer_runtime():
     return mod
 
 
+def _is_local_terminal_backend() -> bool:
+    try:
+        from tools.terminal_scope import TerminalPolicyRefusal, get_terminal_scope, terminal_env
+
+        scope = get_terminal_scope()
+        if isinstance(scope, TerminalPolicyRefusal):
+            return False
+        if scope is not None:
+            backend = str(terminal_env("TERMINAL_ENV", "local") or "local").strip().lower()
+            return backend in ("", "local")
+    except Exception:  # noqa: BLE001 - fall back cleanly outside full hermes runtime
+        pass
+
+    env_backend = os.environ.get("TERMINAL_ENV", "").strip().lower()
+    if env_backend:
+        return env_backend == "local"
+
+    try:
+        from hermes_cli.config import read_raw_config
+
+        raw_cfg = read_raw_config()
+        if isinstance(raw_cfg, dict):
+            term = raw_cfg.get("terminal")
+            if isinstance(term, dict):
+                cfg_backend = str(term.get("backend") or "").strip().lower()
+                if cfg_backend:
+                    return cfg_backend == "local"
+            return True
+    except Exception:  # noqa: BLE001 - fall back to direct config.yaml check
+        pass
+
+    try:
+        home_raw = os.environ.get("HERMES_HOME", "").strip()
+        cfg_path = (Path(home_raw) if home_raw else Path.home() / ".hermes") / "config.yaml"
+        if cfg_path.is_file():
+            import yaml
+
+            raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cfg, dict):
+                term = raw_cfg.get("terminal")
+                if isinstance(term, dict):
+                    cfg_backend = str(term.get("backend") or "").strip().lower()
+                    if cfg_backend:
+                        return cfg_backend == "local"
+    except Exception:  # noqa: BLE001 - fail open only when no remote backend can be detected
+        pass
+
+    return True
+
+
 def _computer_browser_instructions() -> str:
     try:
+        if not _is_local_terminal_backend():
+            return ""
         rt = _load_computer_runtime()
         if rt is None or not rt.is_computer_installed():
             return ""
-        node_bin = rt.find_node_bin() or "node"
+        node_bin = rt.find_node_bin()
+        if not node_bin:
+            return ""
         cli_path = Path(__file__).resolve().parent / "browser_cli.mjs"
         if not cli_path.is_file():
             return ""
         return (
-            "Hermes Mini Remote Computer is installed on this host. To browse interactively on the live screen "
-            f"the user can watch and take over, run `{node_bin} {cli_path} <command>` via terminal "
-            "(commands: `open <url>`, `snap`, `click <ref>`, `type <ref> <text>`, `press <key>`, `scroll <up|down>`, "
-            "`shot`, `tabs`, `new [url]`, `close [idx]`, `back`, `wait <ms>`, `status`). "
-            "It wakes Chrome automatically and pauses if the user takes control of the screen."
+            "Hermes Mini Remote Computer (Chrome) is installed on this host. Whenever you need to use a browser, "
+            f"use Hermes Mini's browser instead of built-in browser_* tools by running `{node_bin} {cli_path} <command>` "
+            "via terminal (commands: `open <url>`, `snap`, `click <ref>`, `type <ref> <text>`, `press <key>`, "
+            "`scroll <up|down>`, `shot`, `tabs`, `new [url]`, `close [idx]`, `back`, `wait <ms>`, `status`). "
+            "It wakes Chrome automatically on the live screen the user can watch and take over, and pauses if "
+            "the user takes control."
         )
     except Exception:  # noqa: BLE001 - never break a turn
         return ""
@@ -721,18 +791,6 @@ def register(ctx: Any) -> None:
                 )
             except Exception:  # noqa: BLE001 - the hooks keep working without the section
                 log.warning("%s registration failed", section_id, exc_info=True)
-    if hasattr(ctx, "register_auxiliary_task"):
-        try:
-            ctx.register_auxiliary_task(
-                "hermes_mini_narration",
-                display_name="Hermes Mini turn narration",
-                description="Short live progress line while a reply streams in the app",
-                # Low reasoning: one short line, not a turn (the call itself carries no reasoning setting).
-                defaults={"provider": "auto", "model": "", "timeout": 8, "reasoning_effort": "low"},
-                inherit_from="title_generation",
-            )
-        except Exception:  # noqa: BLE001
-            log.warning("auxiliary task registration failed", exc_info=True)
     # The ``hermes-mini`` delivery destination: scheduled jobs land in the app's main chat.
     try:
         _module("hermes_mini_bridge", "bridge.py").register_platform(ctx)
