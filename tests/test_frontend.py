@@ -737,13 +737,9 @@ class ChatsPanelShadeTest(unittest.TestCase):
 
 
 class ComputerButtonStaysOutTest(unittest.TestCase):
-    def test_docked_computer_keeps_its_button_when_tools_fold(self):
+    def test_docked_computer_hides_its_button_when_tools_fold(self):
         css = (DASHBOARD / "style.css").read_text(encoding="utf-8")
-        rule = css[css.index("body.computer-docked:not(.tools-open) #screenBtn {"):]
-        self.assertIn("visibility: visible; pointer-events: auto;", rule[:200])
-        # it must come after the fold rule, so it wins at equal specificity or more
-        self.assertGreater(css.index("body.computer-docked:not(.tools-open) #screenBtn {"),
-                           css.index("body:not(.tools-open) .fab.fab-tray {"))
+        self.assertNotIn("body.computer-docked:not(.tools-open) #screenBtn {", css)
 
 
 class ComputerFollowsThemeTest(unittest.TestCase):

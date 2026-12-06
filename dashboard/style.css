@@ -2332,13 +2332,6 @@ body:not(.tools-open) .fab.fab-tray {
     translate 300ms var(--ease-exit) calc((4 - var(--slot)) * 30ms), scale 300ms var(--ease-exit) calc((4 - var(--slot)) * 30ms),
     opacity 200ms ease-in calc((4 - var(--slot)) * 30ms + 80ms), visibility 0s linear 400ms;
 }
-/* On a computer with the computer view open, the Computer button stays out while the tray is folded: it sits in the
-   first slot under Tools (one slot up from its own), so the open view always has its button (the person, 15 Nov 2026). */
-body.computer-docked:not(.tools-open) #screenBtn {
-  translate: 0 -56px; scale: 1; opacity: 1; visibility: visible; pointer-events: auto;
-  transition: transform 160ms var(--ease-spring), background-color 160ms ease, box-shadow 180ms ease,
-    translate 300ms var(--ease-out), scale 300ms var(--ease-out), opacity 200ms ease, visibility 0s;
-}
 /* Tools looks pressed while its tray is out, the way Computer does while the computer is open. */
 body.tools-open #toolsBtn { background: color-mix(in srgb, var(--accent) 22%, var(--surface)); }
 /* A solid hammer-and-screwdriver glyph in the icon colour; drawn at 24px so it reads as large as the 20px line icons. */
