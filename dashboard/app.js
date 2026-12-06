@@ -756,6 +756,7 @@ function expandMerged(messages) {
 
 function chatEntries(messages, { notices = false } = {}) {
   const LEADING_SYSTEM_NOTICE = /^(?:\[System:[^\n]*\]\s*\n\s*\n+)+/;
+  const INTERNAL_USER_NOTICE = /^(?:\[System:|\[IMPORTANT:\s*(?:Background process\b|\d+\s+background process(?:es)?\b|\d+\s+background subagent\b|MCP servers have been reloaded\b)|\[Background process \S+ (?:heartbeat #\d+ |finished\b)|\[Your active task list was preserved across context compression\]|\[(?:PRIOR )?CONTEXT\b)/;
   const entries = [];
   const expanded = expandMerged(messages);
   let seenAssistantInTurn = false;
@@ -799,7 +800,7 @@ function chatEntries(messages, { notices = false } = {}) {
     if (message.role === "user") {
       cleanUserSource = cleanUserSource.trimStart().replace(LEADING_SYSTEM_NOTICE, "").trimStart();
       raw = raw.trimStart().replace(LEADING_SYSTEM_NOTICE, "").trimStart();
-      if (!raw || raw.startsWith("[System:") || cleanUserSource.startsWith("[System:")) continue;
+      if (!raw || INTERNAL_USER_NOTICE.test(raw) || INTERNAL_USER_NOTICE.test(cleanUserSource)) continue;
     }
     const images = [];
     const files = [];
@@ -8510,18 +8511,47 @@ const botScreen = {
   onRpcDisconnected: () => botScreen.ready?.onRpcDisconnected(),
 };
 
+async function computerRpc(method, params = {}) {
+  const base = "/api/plugins/hermes-mini/computer";
+  if (method === "display.status") return api(`${base}/status`);
+  const post = (sub) => api(`${base}/${sub}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params || {}),
+  });
+  if (method === "display.start") return post("start");
+  if (method === "display.stop") return post("stop");
+  if (method === "display.observe") return post("observe");
+  if (method === "display.lease.acquire") return post("lease/acquire");
+  if (method === "display.lease.release") return post("lease/release");
+  throw new Error(`Unknown computer method: ${method}`);
+}
+
 function botScreenDeps() {
   return {
-    rpc,
+    rpc: computerRpc,
     isDocked,
     agentName: AGENT,
     // While a reply is streaming, an automatic take-over would refuse the agent's very next keystroke, so
     // the viewer asks first (a toast, then the next tap goes through).
     isAgentBusy: () => Boolean(state.streaming),
     getConnection: () => ({
-      ready: Boolean(state.wsReady && state.ws && state.ws.readyState === WebSocket.OPEN),
-      epoch: state.connectionEpoch,
+      ready: true,
+      epoch: state.connectionEpoch || 1,
     }),
+    sendInstallPrompt: async (promptText) => {
+      if (state.homeId && state.viewedId !== state.homeId) {
+        await switchSession(state.homeId);
+      }
+      if (state.readOnly || state.streaming || state.sending) {
+        showToast("Main chat is busy right now — try again once it finishes", "error");
+        return false;
+      }
+      if (!isDocked()) botScreen.close();
+      els.input.value = promptText;
+      void send();
+      return true;
+    },
     onClose: () => {
       if (typeof activity !== "undefined") activity.resumeInlineComputer();
     },
@@ -8541,11 +8571,11 @@ const inlineComputer = {
       inlineComputerLoading = import("./computer/inline-stream.js")
         .then(({ createInlineStream }) => {
           inlineComputer.ready = createInlineStream({
-            rpc,
+            rpc: computerRpc,
             agentName: () => AGENT,
             getConnection: () => ({
-              ready: Boolean(state.wsReady && state.ws && state.ws.readyState === WebSocket.OPEN),
-              epoch: state.connectionEpoch,
+              ready: true,
+              epoch: state.connectionEpoch || 1,
             }),
             onOpenFull: () => {
               if (typeof activity !== "undefined") activity.hideInlineComputer();

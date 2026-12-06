@@ -20,6 +20,7 @@ export const botScreenHtml = (NAME) => `
         <p id="bsOverlayBody">This only reads the bot's desktop status.</p>
         <!-- Shown only while the desktop is stopped: centred under the message that says to start it. -->
         <button id="bsStart" class="bs-btn" type="button" hidden>Start Screen</button>
+        <button id="bsInstall" class="bs-btn" type="button" hidden>Ask ${NAME} to set it up</button>
       </div>
     </div>
     <!-- Phones: a visible trackpad surface under the picture. trackpad.js listens on it too, so

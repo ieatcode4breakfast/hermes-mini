@@ -28,7 +28,7 @@ const VALID_STOP_REASONS = new Set(["user", "interrupted", "error"]);
 
 let treeSeq = 0;
 
-const COMPUTER_TERMINAL_RE = /\b(?:vpc|xdotool|agent-browser|cua-driver|bot_desktop)\b|DISPLAY\s*=\s*:/;
+const COMPUTER_TERMINAL_RE = /\b(?:vpc|xdotool|agent-browser|cua-driver|bot_desktop|browser_cli\.mjs|hermes-mini-browser|mini-browser)\b|DISPLAY\s*=\s*:/;
 
 export function isComputerToolCall(name, args) {
   const rawName = String(name || "").trim().toLowerCase();

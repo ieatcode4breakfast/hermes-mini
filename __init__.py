@@ -506,6 +506,9 @@ def _pre_llm_call(*args: Any, **kwargs: Any) -> dict[str, str] | None:
         chat = _app_chat(kw.get("session_id"), kw.get("parent_session_id"))
         if chat:
             text += f"\n\nScheduled jobs from this chat default to deliver='hermes-mini:{chat[0]}'."
+        browser_hint = _computer_browser_instructions()
+        if browser_hint:
+            text += f"\n\n{browser_hint}"
         extra = _app_instructions()
         if extra:
             text = f"{text}\n\n{extra}"
@@ -581,7 +584,7 @@ _COMPUTER_WATCH_REMINDER = (
     "keep the browser tab you are working on focused in the foreground.]"
 )
 _COMPUTER_TERMINAL_RE = re.compile(
-    r"\b(?:vpc|xdotool|agent-browser|cua-driver|bot_desktop)\b|DISPLAY\s*=\s*:"
+    r"\b(?:vpc|xdotool|agent-browser|cua-driver|bot_desktop|browser_cli\.mjs|hermes-mini-browser|mini-browser)\b|DISPLAY\s*=\s*:"
 )
 _REMINDED_TURNS_LOCK = threading.Lock()
 _REMINDED_TURNS: dict[tuple[str, str], None] = {}
@@ -600,14 +603,50 @@ def _is_computer_tool_call(tool_name: str, args: dict[str, Any]) -> bool:
     return False
 
 
+def _load_computer_runtime():
+    import importlib.util
+    name = "hermes_mini_computer_runtime"
+    mod = sys.modules.get(name)
+    if mod is not None:
+        return mod
+    rt_path = Path(__file__).resolve().parent / "computer_runtime.py"
+    if not rt_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(name, rt_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _computer_browser_instructions() -> str:
+    try:
+        rt = _load_computer_runtime()
+        if rt is None or not rt.is_computer_installed():
+            return ""
+        node_bin = rt.find_node_bin() or "node"
+        cli_path = Path(__file__).resolve().parent / "browser_cli.mjs"
+        if not cli_path.is_file():
+            return ""
+        return (
+            "Hermes Mini Remote Computer is installed on this host. To browse interactively on the live screen "
+            f"the user can watch and take over, run `{node_bin} {cli_path} <command>` via terminal "
+            "(commands: `open <url>`, `snap`, `click <ref>`, `type <ref> <text>`, `press <key>`, `scroll <up|down>`, "
+            "`shot`, `tabs`, `new [url]`, `close [idx]`, `back`, `wait <ms>`, `status`). "
+            "It wakes Chrome automatically and pauses if the user takes control of the screen."
+        )
+    except Exception:  # noqa: BLE001 - never break a turn
+        return ""
+
+
 def _desktop_running() -> bool:
     try:
-        from tools.bot_desktop import runtime as desktop_runtime
-    except Exception:  # noqa: BLE001 - optional desktop runtime
-        return False
-    try:
-        env = desktop_runtime.published_env()
-        return bool(isinstance(env, dict) and env.get("DISPLAY"))
+        rt = _load_computer_runtime()
+        if rt is None:
+            return False
+        return bool(rt.get_computer().is_running() or rt.has_active_viewers_from_disk())
     except Exception:  # noqa: BLE001 - fail-open if desktop probe errors
         return False
 

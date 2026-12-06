@@ -53,6 +53,11 @@ class HookTestCase(DisposableHome):
         self.push = load_module("hermes_mini_push", PROJECT_ROOT / "push_store.py")
         self.chats = load_module("hermes_mini_app_chats", PROJECT_ROOT / "app_chats.py")
 
+        # Isolate hook tests from whether Chrome/Xvnc happen to be installed on the host.
+        _orig_hint = self.hooks._computer_browser_instructions
+        self.hooks._computer_browser_instructions = lambda: ""
+        self.addCleanup(lambda: setattr(self.hooks, "_computer_browser_instructions", _orig_hint))
+
     def tearDown(self):
         sys.modules.pop("hermes_state", None)
         super().tearDown()
@@ -329,28 +334,24 @@ class TransformToolResultComputerWatchTest(HookTestCase):
     """_transform_tool_result injects the active-tab reminder once per turn for app chats when desktop is up."""
 
     def _fake_desktop(self, env):
-        tools_pkg = types.ModuleType("tools")
-        bd_pkg = types.ModuleType("tools.bot_desktop")
-        rt_mod = types.ModuleType("tools.bot_desktop.runtime")
-        rt_mod.published_env = lambda: env
-        tools_pkg.bot_desktop = bd_pkg
-        bd_pkg.runtime = rt_mod
-        modules = {
-            "tools": tools_pkg,
-            "tools.bot_desktop": bd_pkg,
-            "tools.bot_desktop.runtime": rt_mod,
-        }
+        running = bool(isinstance(env, dict) and env.get("DISPLAY"))
+        rt_mod = types.ModuleType("hermes_mini_computer_runtime")
+        class _FakeComp:
+            def is_running(self):
+                return running
+        rt_mod.get_computer = lambda: _FakeComp()
+        rt_mod.has_active_viewers_from_disk = lambda: False
+        rt_mod.is_computer_installed = lambda: False
+        rt_mod.find_node_bin = lambda: None
         sentinel = object()
-        saved = {name: sys.modules.get(name, sentinel) for name in modules}
-        for name, mod in modules.items():
-            sys.modules[name] = mod
+        old = sys.modules.get("hermes_mini_computer_runtime", sentinel)
+        sys.modules["hermes_mini_computer_runtime"] = rt_mod
 
         def restore():
-            for name, old_mod in saved.items():
-                if old_mod is sentinel:
-                    sys.modules.pop(name, None)
-                else:
-                    sys.modules[name] = old_mod
+            if old is sentinel:
+                sys.modules.pop("hermes_mini_computer_runtime", None)
+            else:
+                sys.modules["hermes_mini_computer_runtime"] = old
 
         self.addCleanup(restore)
 
@@ -386,6 +387,7 @@ class TransformToolResultComputerWatchTest(HookTestCase):
             "agent-browser open https://example.com",
             "cua-driver screenshot",
             "python3 -m bot_desktop",
+            "node /root/.hermes/plugins/hermes-mini/browser_cli.mjs open https://example.com",
             "DISPLAY=:99 chromium",
         ], start=2):
             res = self.hooks._transform_tool_result(
@@ -441,7 +443,7 @@ class TransformToolResultComputerWatchTest(HookTestCase):
         ))
 
         # Exception in desktop probe -> fail-open (returns None, does not raise)
-        sys.modules["tools.bot_desktop.runtime"].published_env = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        sys.modules["hermes_mini_computer_runtime"].get_computer = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
         self.assertIsNone(self.hooks._transform_tool_result(
             tool_name="computer_use", session_id="app3", turn_id="t2", result="ok",
         ))

@@ -61,5 +61,46 @@ class InternalRowsTest(unittest.TestCase):
         self.assertEqual(out, '"hi\\nthere"')
 
 
+
+
+class InternalUserNoticeFilterTest(unittest.TestCase):
+    @unittest.skipUnless(__import__('importlib.util').util.find_spec('fastapi') is not None, 'FastAPI not installed')
+    def test_plugin_api_hides_internal_notices_and_keeps_skills(self):
+        import importlib.util
+        from pathlib import Path
+        spec = importlib.util.spec_from_file_location("test_hm_plugin_api_notices", Path(__file__).resolve().parent.parent / "dashboard/plugin_api.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        hidden_samples = [
+            "[System: The active model for this chat has changed to X]",
+            "[IMPORTANT: Background process proc_abc matched watch pattern \"Listening\".\nCommand: Xvnc :99]",
+            "[IMPORTANT: Background process proc_abc exited (exit code 0).]",
+            "[IMPORTANT: 2 background processes completed for this session.]",
+            "[IMPORTANT: 3 background subagent delegations finished.]",
+            "[IMPORTANT: MCP servers have been reloaded. Tool list updated.]",
+            "[Background process proc_abc heartbeat #1 — still running]",
+            "[Background process proc_abc finished with code 0]",
+            "[Your active task list was preserved across context compression]",
+            "[CONTEXT summary follows]",
+            "[PRIOR CONTEXT from earlier turns]",
+        ]
+        for sample in hidden_samples:
+            self.assertEqual(mod._search_user_text(sample), "", sample)
+            self.assertTrue(mod._is_hidden_notice_part(None, sample), sample)
+
+        # Skill invocation wrapper MUST NOT be hidden
+        skill_msg = (
+            "[IMPORTANT: The user has invoked the \"demo\" skill. The full skill content is loaded below.]\n"
+            "The user has provided the following instruction alongside the skill invocation: hello world"
+        )
+        self.assertIn("hello world", mod._search_user_text(skill_msg))
+        self.assertFalse(mod._is_hidden_notice_part(None, skill_msg))
+
+        # Regular user message MUST NOT be hidden
+        self.assertEqual(mod._search_user_text("Hello there!"), "Hello there!")
+
+
 if __name__ == "__main__":
     unittest.main()

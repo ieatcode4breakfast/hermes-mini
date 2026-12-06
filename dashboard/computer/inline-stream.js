@@ -12,7 +12,7 @@ const PREFIX = (() => {
 function displayUrl(ticket, path) {
   const proto = typeof location !== "undefined" && location.protocol === "https:" ? "wss:" : "ws:";
   const host = typeof location !== "undefined" && location.host ? location.host : "localhost";
-  const raw = String(path || "/api/display/ws");
+  const raw = String(path || "/api/plugins/hermes-mini/computer/ws");
   const withSlash = raw.startsWith("/") ? raw : `/${raw}`;
   const url = new URL(`${proto}//${host}${PREFIX}${withSlash}`);
   url.searchParams.set("display_ticket", ticket);

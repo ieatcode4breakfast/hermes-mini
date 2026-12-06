@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Pivoted **Remote Computer** to a self-contained, opt-in virtual Chrome browser (`computer_runtime.py`, `browser_cli.mjs`, `dashboard/computer_api.py`, `dashboard/computer/screen.js`, `dashboard/computer/markup.js`, `dashboard/computer/inline-stream.js`, `dashboard/app.js`, `dashboard/activity.js`, `__init__.py`, `dashboard/plugin_api.py`): removes all private `tools.bot_desktop` imports, shows a simple opt-in setup card on Linux that redirects to Main Chat to have the agent install TigerVNC + `xclip` + official Google Chrome (or native Chromium fallback), auto-starts the browser once installed, auto-sleeps after 30 min idle, and injects browser CLI instructions only when installed.
+
+### Fixed
+
+- Hid internal background-process alerts/heartbeats, background subagent completion notices, MCP server reload notices, compaction task-list reminders, and raw context-compaction markers from both chat history and Search while preserving `/skill` invocations (`dashboard/app.js`, `dashboard/plugin_api.py`, `dashboard/sw.js`).
+
 ## [0.4.7] — 2026-12-06
 
 ### Changed

@@ -1046,11 +1046,11 @@ def _merged_job_ids(conn: sqlite3.Connection, session_ids: list[str]) -> list[in
 
 
 def _is_hidden_notice_part(display_kind: Any, content: Any) -> bool:
-    """True when a merged user constituent is an internal notice (model switch, [System:…], etc.)."""
+    """True when a merged user constituent is an internal notice (model switch, [System:…], background alerts, etc.)."""
     kind = str(display_kind or "").strip().lower()
     if kind in USER_SKIP_KINDS_SET:
         return True
-    return isinstance(content, str) and content.lstrip().startswith("[System:")
+    return isinstance(content, str) and bool(INTERNAL_USER_NOTICE_RE.match(content.lstrip()))
 
 
 def _merged_job_parts(conn: sqlite3.Connection, session_id: str) -> dict[str, list[dict[str, Any]]]:
@@ -3313,6 +3313,15 @@ USER_SKIP_KINDS = (
 USER_SKIP_KINDS_SET = frozenset(USER_SKIP_KINDS)
 USER_SKIP_KINDS_SQL = ", ".join(f"'{kind}'" for kind in USER_SKIP_KINDS)
 LEGACY_HEARTBEAT_RE = re.compile(r"^\[Background process \S+ heartbeat #\d+ ")
+INTERNAL_USER_NOTICE_RE = re.compile(
+    r"^(?:"
+    r"\[System:"
+    r"|\[IMPORTANT:\s*(?:Background process\b|\d+\s+background process(?:es)?\b|\d+\s+background subagent\b|MCP servers have been reloaded\b)"
+    r"|\[Background process \S+ (?:heartbeat #\d+ |finished\b)"
+    r"|\[Your active task list was preserved across context compression\]"
+    r"|\[(?:PRIOR )?CONTEXT\b"
+    r")"
+)
 LEADING_SYSTEM_NOTICE_RE = re.compile(r"^(?:\[System:[^\n]*\]\s*\n\s*\n+)+")
 STEER_WRAP_RE = re.compile(
     r"\[OUT-OF-BAND USER MESSAGE\b[^\]]*\]\s*([\s\S]*?)\s*\[/OUT-OF-BAND USER MESSAGE\]"
@@ -3373,7 +3382,7 @@ def _describe_skill_invocation(content: str) -> tuple[list[str], str] | None:
 def _search_user_text(raw: str) -> str:
     """The text a user-role row draws in a user bubble, or '' when app.js chatEntries skips it."""
     stripped = LEADING_SYSTEM_NOTICE_RE.sub("", raw.lstrip()).lstrip()
-    if not stripped or stripped.startswith("[System:") or LEGACY_HEARTBEAT_RE.match(stripped):
+    if not stripped or INTERNAL_USER_NOTICE_RE.match(stripped) or LEGACY_HEARTBEAT_RE.match(stripped):
         return ""
     skill = _describe_skill_invocation(stripped)
     text = skill[1] if skill else stripped
@@ -4347,17 +4356,10 @@ async def put_settings(request: Request):
 
 
 def _desktop_prerequisites() -> bool:
-    """Whether Hermes' Bot Desktop can be shown here (installed and supported, running or startable)."""
+    """Whether Hermes Mini's opt-in Remote Computer is supported on this host (Linux)."""
     try:
-        from tools.bot_desktop import runtime
-
-        status = runtime.status()
-        if not getattr(status, "supported", False) or not getattr(status, "installed", False):
-            return False
-        # Starting a desktop is the viewer's own on-demand action; a blocker means it could not start.
-        return getattr(status, "blocker", None) is None
-    except Exception as exc:  # noqa: BLE001 - an absent optional module means "no computer"
-        log.debug("capability: desktop status unavailable: %s", exc)
+        return sys.platform.startswith("linux")
+    except Exception:  # noqa: BLE001
         return False
 
 

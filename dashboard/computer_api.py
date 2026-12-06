@@ -1,194 +1,226 @@
-"""Optional computer-module backend: authenticated clipboard access.
+"""Self-contained Remote Computer backend for Hermes Mini.
 
-The viewer itself is the bundled ``dashboard/computer`` module and the stream is Hermes' own
-``/api/display/ws`` (single-use display ticket + control lease). This router only adds the two
-clipboard verbs. Hermes starts the desktop with ``-SendCutText=0`` so watchers never receive the
-holder's clipboard over RFB; reading it here instead keeps that rule while letting the person who
-holds control copy and paste.
+Manages Hermes Mini's own isolated Xvnc + Chrome virtual browser via ``computer_runtime.py``,
+with zero dependency on Hermes's internal ``bot_desktop`` module.
 
-Authorization is Hermes' Bot Desktop lease (``tools.bot_desktop.lease.human_holds``): only the
-person who currently holds control may read or write the clipboard. Every route is mounted under the
-authenticated ``/api`` scope, so there is no separate secret and nothing is weakened.
-
-This module is loaded only when the computer routes are requested; the app shell never imports it.
+All routes are mounted under ``/api/plugins/hermes-mini/computer/`` (protected by Hermes's
+dashboard auth and ``PluginApiWebSocketGate``). The RFB WebSocket additionally requires a
+single-use 30-second ``display_ticket`` minted by ``POST /computer/observe``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
+import sys
+from pathlib import Path
+from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 log = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Xvnc's own cut-text limit.
 CLIPBOARD_MAX_BYTES = 256 * 1024
 IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 IMAGE_MAX_BYTES = 15 * 1024 * 1024
 
 
-# Copying reads the X selection straight through Tk, with no external clipboard tool to install or break. The same
-# interpreter runs the helper with only the desktop's display and authority. Tk asks for text, so an image-only
-# clipboard reads as empty instead of arriving as decoded image bytes.
-_CLIPBOARD_READER = r"""
-import sys
-import tkinter
+def _load_runtime():
+    name = "hermes_mini_computer_runtime"
+    mod = sys.modules.get(name)
+    if mod is not None:
+        return mod
+    path = Path(__file__).resolve().parent.parent / "computer_runtime.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load computer runtime from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
-selection = "PRIMARY" if sys.argv[1] == "primary" else "CLIPBOARD"
-root = tkinter.Tk()
-root.withdraw()
-try:
+
+def _computer():
+    return _load_runtime().get_computer()
+
+
+async def _json_body(request: Request) -> dict[str, Any]:
     try:
-        text = (root.selection_get(selection=selection, type="UTF8_STRING")
-                if selection == "PRIMARY" else root.clipboard_get(type="UTF8_STRING"))
-    except tkinter.TclError:
-        text = (root.selection_get(selection=selection, type="STRING")
-                if selection == "PRIMARY" else root.clipboard_get(type="STRING"))
-except tkinter.TclError:
-    text = ""
-finally:
-    root.destroy()
-sys.stdout.buffer.write(text.encode("utf-8", errors="replace"))
-"""
+        raw = await request.body()
+        if not raw:
+            return {}
+        import json
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
-def _read_desktop_clipboard(which: str = "clipboard") -> str:
-    import os
-    import subprocess
-    import sys
+@router.get("/status")
+async def computer_status():
+    return JSONResponse(_computer().status_snapshot())
 
-    from tools.bot_desktop.runtime import published_env
 
-    env = published_env()
-    if not env or not env.get("DISPLAY"):
-        raise RuntimeError("desktop not running")
-    child_env = {
-        "PATH": "/usr/bin:/bin",
-        "HOME": os.environ.get("HOME", "/root"),
-        **{k: env[k] for k in ("DISPLAY", "XAUTHORITY", "LANG", "LC_ALL") if env.get(k)},
-    }
+@router.post("/start")
+async def computer_start():
     try:
-        done = subprocess.run(
-            [sys.executable, "-c", _CLIPBOARD_READER, which],
-            env=child_env, capture_output=True, timeout=3, stdin=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""  # the helper could not start or the display did not answer
-    if done.returncode != 0:
-        return ""
-    return done.stdout[:CLIPBOARD_MAX_BYTES].decode("utf-8", errors="replace")
+        snap = await _computer().start()
+        return JSONResponse(snap)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"detail": str(exc)}, status_code=503)
 
 
-def _human_holds() -> tuple[bool, str]:
-    """``(allowed, refusal)`` from the desktop control lease (the only authority for this verb)."""
+@router.post("/stop")
+async def computer_stop():
+    snap = await _computer().stop()
+    return JSONResponse(snap)
+
+
+@router.post("/observe")
+async def computer_observe(request: Request):
+    body = await _json_body(request)
+    vid = body.get("viewer_id")
+    vid_str = str(vid).strip() if isinstance(vid, str) and vid.strip() else None
     try:
-        from tools.bot_desktop import lease
+        return JSONResponse(_computer().mint_observe(vid_str))
+    except RuntimeError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
 
-        if not lease.human_holds():
-            return False, "take over first"
-        return True, ""
-    except Exception:  # noqa: BLE001 - without the lease we cannot prove control, so refuse
-        log.warning("computer clipboard: lease check failed", exc_info=True)
-        return False, "control state unavailable"
+
+@router.post("/lease/acquire")
+async def computer_lease_acquire(request: Request):
+    body = await _json_body(request)
+    vid = str(body.get("viewer_id") or "").strip()
+    if not vid:
+        return JSONResponse({"detail": "viewer_id is required"}, status_code=400)
+    return JSONResponse(await _computer().acquire_lease(vid))
+
+
+@router.post("/lease/release")
+async def computer_lease_release(request: Request):
+    body = await _json_body(request)
+    vid = str(body.get("viewer_id") or "").strip()
+    if not vid:
+        return JSONResponse({"detail": "viewer_id is required"}, status_code=400)
+    return JSONResponse(await _computer().release_lease(vid))
 
 
 @router.get("/clipboard")
-async def desktop_clipboard(which: str = "clipboard"):
-    """Read the selection on the desktop: ``clipboard`` (Ctrl+C) or ``primary`` (highlighted text)."""
+async def computer_clipboard_get(which: str = "clipboard"):
     if which not in ("clipboard", "primary"):
         return JSONResponse({"detail": "which must be clipboard or primary"}, status_code=400)
-    allowed, refusal = _human_holds()
-    if not allowed:
-        return JSONResponse({"detail": refusal}, status_code=403 if refusal == "take over first" else 503)
+    comp = _computer()
+    if not comp.human_holds():
+        return JSONResponse(
+            {"detail": "Take control of the computer before reading its clipboard."},
+            status_code=403,
+        )
     try:
-        text = await asyncio.to_thread(_read_desktop_clipboard, which)
+        text = await asyncio.to_thread(comp.read_clipboard_sync, which)
     except Exception as exc:  # noqa: BLE001
-        log.warning("computer clipboard: read failed: %s", exc)
-        return JSONResponse({"detail": "could not read the clipboard"}, status_code=500)
-    return {"text": text}
-
-
-def _png_bytes(data: bytes, mime: str) -> tuple[bytes, str]:
-    """(bytes, target type) to hand xclip: PNG when Pillow can convert, else the original bytes and type."""
-    if mime == "image/png":
-        return data, "image/png"
-    try:
-        import io
-
-        from PIL import Image
-    except Exception:  # noqa: BLE001 - no Pillow: xclip advertises the image as it arrived
-        return data, mime
-    with Image.open(io.BytesIO(data)) as image:
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-    return buffer.getvalue(), "image/png"
-
-
-def _write_desktop_clipboard_image(data: bytes, mime: str) -> None:
-    """Put image bytes on the desktop CLIPBOARD selection. Blocking: the route runs it in a worker."""
-    import subprocess
-
-    from tools.bot_desktop.runtime import published_env
-
-    data, target = _png_bytes(data, mime)
-    env = published_env()
-    if not env or not env.get("DISPLAY"):
-        raise RuntimeError("desktop not running")
-    child_env = {"PATH": "/usr/bin:/bin", **{k: v for k, v in env.items() if k in ("DISPLAY", "XAUTHORITY")}}
-    # xclip forks a child to own the selection after reading stdin, so stdout/stderr go to DEVNULL:
-    # otherwise that child keeps our pipes open and subprocess.run waits on it until the timeout.
-    done = subprocess.run(
-        ["xclip", "-selection", "clipboard", "-t", target, "-i"],
-        input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env=child_env, timeout=5,
-    )
-    if done.returncode != 0:
-        raise RuntimeError(f"xclip exited {done.returncode}")
-
-
-async def _read_capped(request: Request, limit: int) -> bytes | None:
-    """The request body, or None once it exceeds *limit* (streamed so an oversize upload is not held)."""
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in request.stream():
-        total += len(chunk)
-        if total > limit:
-            return None
-        chunks.append(chunk)
-    return b"".join(chunks)
+        log.warning("computer clipboard read failed: %s", exc)
+        return JSONResponse({"detail": "Could not read the remote clipboard."}, status_code=502)
+    return JSONResponse({"text": text})
 
 
 @router.post("/clipboard-image")
-async def desktop_clipboard_image(request: Request):
-    """Set the desktop clipboard to a picture (a screenshot from the device)."""
-    mime = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+async def computer_clipboard_image(request: Request):
+    mime = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
     if mime not in IMAGE_TYPES:
-        return JSONResponse({"detail": "send a PNG, JPEG, WebP or GIF image"}, status_code=415)
-    try:
-        declared = int(request.headers.get("content-length") or 0)
-    except ValueError:
-        declared = 0
-    if declared > IMAGE_MAX_BYTES:
-        return JSONResponse({"detail": "image too large"}, status_code=413)
-    allowed, refusal = _human_holds()
-    if not allowed:
-        return JSONResponse({"detail": refusal}, status_code=403 if refusal == "take over first" else 503)
-    try:
-        body = await _read_capped(request, IMAGE_MAX_BYTES)
-    except Exception as exc:  # noqa: BLE001 - client went away mid-upload
-        log.warning("computer clipboard image: upload failed: %s", exc)
-        return JSONResponse({"detail": "could not read the image"}, status_code=400)
-    if body is None:
-        return JSONResponse({"detail": "image too large"}, status_code=413)
+        return JSONResponse({"detail": "Unsupported image type."}, status_code=415)
+    comp = _computer()
+    if not comp.human_holds():
+        return JSONResponse(
+            {"detail": "Take control of the computer before pasting an image."},
+            status_code=403,
+        )
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(chunks) + len(chunk) > IMAGE_MAX_BYTES:
+            return JSONResponse({"detail": "Image is too large (15 MB max)."}, status_code=413)
+        chunks.extend(chunk)
+    body = bytes(chunks)
     if not body:
-        return JSONResponse({"detail": "empty image"}, status_code=400)
+        return JSONResponse({"detail": "Empty image."}, status_code=400)
     try:
-        await asyncio.to_thread(_write_desktop_clipboard_image, body, mime)
+        await asyncio.to_thread(comp.write_clipboard_image_sync, body, mime)
     except Exception as exc:  # noqa: BLE001
-        log.warning("computer clipboard image: write failed: %s", exc)
-        return JSONResponse({"detail": "could not set the clipboard"}, status_code=500)
-    return {"ok": True}
+        log.warning("computer clipboard image write failed: %s", exc)
+        return JSONResponse({"detail": "Could not paste image to the remote clipboard."}, status_code=502)
+    return JSONResponse({"ok": True})
+
+
+@router.websocket("/ws")
+async def computer_rfb_ws(ws: WebSocket):
+    comp = _computer()
+    ticket = ws.query_params.get("display_ticket", "")
+    viewer_id = comp.consume_ticket(ticket)
+    if not viewer_id:
+        await ws.close(code=4401, reason="invalid or expired ticket")
+        return
+    if not comp.is_running():
+        await ws.close(code=4409, reason="computer not running")
+        return
+    try:
+        reader, writer = await asyncio.open_unix_connection(str(comp.rfb_sock))
+    except OSError as exc:
+        log.warning("computer RFB socket connect failed: %s", exc)
+        await ws.close(code=4409, reason="display socket unavailable")
+        return
+
+    await ws.accept()
+    comp.viewer_connected(viewer_id)
+
+    async def _rfb_to_ws() -> None:
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                await ws.send_bytes(data)
+        except Exception:
+            pass
+
+    async def _ws_to_rfb() -> None:
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                raw = msg.get("bytes")
+                if raw:
+                    comp.touch_activity()
+                    writer.write(raw)
+                    await writer.drain()
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+
+    t1 = asyncio.create_task(_rfb_to_ws())
+    t2 = asyncio.create_task(_ws_to_rfb())
+    try:
+        done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+        for p in pending:
+            p.cancel()
+        for d in done:
+            try:
+                d.result()
+            except Exception:
+                pass
+    finally:
+        comp.viewer_disconnected(viewer_id)
+        try:
+            writer.close()
+        except Exception:
+            pass
+        try:
+            await ws.close()
+        except Exception:
+            pass

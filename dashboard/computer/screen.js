@@ -43,7 +43,7 @@ const FLOAT_CLEARANCE_PX = 44; // small bottom band kept free in #bsHost under a
 
 function displayUrl(ticket, path) {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const raw = String(path || "/api/display/ws");
+  const raw = String(path || "/api/plugins/hermes-mini/computer/ws");
   const withSlash = raw.startsWith("/") ? raw : `/${raw}`;
   const url = new URL(`${proto}//${location.host}${PREFIX}${withSlash}`);
   url.searchParams.set("display_ticket", ticket);
@@ -190,6 +190,7 @@ export function createBotScreen(deps) {
   const backBtn = $("bsBack");
   const handbackBtn = $("bsHandback");
   const startBtn = $("bsStart");
+  const installBtn = $("bsInstall");
   const keyboardBtn = $("bsKeyboard");
   const pasteBtn = $("bsPaste");
   const copyBtn = $("bsCopy");
@@ -255,6 +256,19 @@ export function createBotScreen(deps) {
   let acquiring = false; // one display.lease.acquire at a time; input in between is dropped
   let takeWindowUntil = 0; // after the "agent is working" toast, input before this still takes over
   let idleTimer = null; // 20 s of quiet while holding
+  let setupPollTimer = null;
+  let setupRequested = false;
+  function clearSetupPoll() {
+    if (setupPollTimer) { clearTimeout(setupPollTimer); setupPollTimer = null; }
+  }
+  function scheduleSetupPoll() {
+    clearSetupPoll();
+    if (!openFlag || phase !== "setup") return;
+    setupPollTimer = setTimeout(() => {
+      setupPollTimer = null;
+      if (openFlag && phase === "setup") void refreshStatus();
+    }, 3000);
+  }
   let countdownTimer = null; // the last 5 s, drawn as a ring on Hand Back
 
   const conn = () => deps.getConnection() || { ready: false, epoch: 0 };
@@ -447,9 +461,39 @@ export function createBotScreen(deps) {
     renderChrome();
   }
 
+  function buildInstallPrompt() {
+    const missing = Array.isArray(status && status.missing) && status.missing.length
+      ? status.missing.join(" and ")
+      : "TigerVNC (Xvnc) and Google Chrome/Chromium";
+    const nodeNote = status && status.node_ok === false
+      ? " Also ensure Node.js 22+ is installed on PATH."
+      : "";
+    return (
+      `Please set up Hermes Mini's opt-in Remote Computer on this Linux host (currently missing: ${missing}). ` +
+      "Install only these system packages — no full desktop environment and no changes to Hermes config: " +
+      "1) TigerVNC virtual display (`tigervnc-standalone-server` for `Xvnc`, plus `xauth` and `xclip` for clipboard support); " +
+      "2) Official Google Chrome (`google-chrome-stable` from Google's official Linux repository at `https://dl.google.com/linux/chrome-stable/deb/` on Debian/Ubuntu, which supports both amd64 and arm64) — only fall back to native non-Snap Chromium if Google Chrome is unavailable for this OS/architecture." +
+      nodeNote + " " +
+      "Verify `which Xvnc` and `which google-chrome || which chromium || which chromium-browser` both succeed, " +
+      "then let me know it's ready so I can open Remote Computer."
+    );
+  }
+
   function overlayForPhase() {
     if (phase === "loading") {
-      return { title: "Checking the screen…", body: `Reading ${AGENT}'s desktop status.` };
+      return { title: "Checking the screen…", body: `Reading ${AGENT}'s computer status.` };
+    }
+    if (phase === "setup") {
+      if (setupRequested) {
+        return {
+          title: "Setting up Remote Computer…",
+          body: `Waiting for ${AGENT} to finish installing. The browser will start automatically.`,
+        };
+      }
+      return {
+        title: "Set up Remote Computer",
+        body: `Let ${AGENT} set up a dedicated browser you can watch live and take over anytime.`,
+      };
     }
     if (phase === "unavailable") {
       return { title: "Screen unavailable", body: unavailableText };
@@ -488,6 +532,10 @@ export function createBotScreen(deps) {
 
     startBtn.hidden = !(status && status.supported && status.installed && status.running === false);
     startBtn.disabled = busy;
+    if (installBtn) {
+      installBtn.hidden = !(phase === "setup" && !setupRequested && typeof deps.sendInstallPrompt === "function");
+      installBtn.disabled = busy;
+    }
 
     // Without control there is no remote keyboard, so hide it instead of spending scarce phone height on a dead control.
     keyboardBtn.hidden = !hold;
@@ -789,17 +837,28 @@ export function createBotScreen(deps) {
 
   function applyStatus(next) {
     if (!next || !openFlag) return;
+    const wasSetup = phase === "setup";
     status = { ...(status || {}), ...next };
     lease = next.lease || lease;
     syncLeaseInput();
     if (status.supported === false) {
-      unavailableText = "This Hermes build does not support the bot desktop.";
+      clearSetupPoll();
+      setupRequested = false;
+      unavailableText = "Remote Computer currently requires a Linux host.";
       setPhase("unavailable");
       return;
     }
     if (status.installed === false) {
-      unavailableText = "The bot desktop packages are not installed on this host.";
-      setPhase("unavailable");
+      if (rfb || socket) detachViewer({ handBack: false });
+      setPhase("setup");
+      scheduleSetupPoll();
+      return;
+    }
+    clearSetupPoll();
+    const shouldAutoStart = wasSetup && !status.running;
+    setupRequested = false;
+    if (shouldAutoStart) {
+      void startScreen();
       return;
     }
     if (!status.running) {
@@ -1221,6 +1280,8 @@ export function createBotScreen(deps) {
     leaseEventSeq = 0;
     clearRetry();
     clearIdleTimers();
+    clearSetupPoll();
+    setupRequested = false;
     acquiring = false;
     takeWindowUntil = 0;
     prevFocus = document.activeElement;
@@ -1509,6 +1570,21 @@ export function createBotScreen(deps) {
   }
   handbackBtn.addEventListener("click", () => void handBack());
   startBtn.addEventListener("click", () => void startScreen());
+  if (installBtn) installBtn.addEventListener("click", async () => {
+    if (typeof deps.sendInstallPrompt !== "function" || busy) return;
+    installBtn.disabled = true;
+    let sent = false;
+    try {
+      sent = (await deps.sendInstallPrompt(buildInstallPrompt())) !== false;
+    } catch {
+      sent = false;
+    }
+    installBtn.disabled = false;
+    if (!sent) return;
+    setupRequested = true;
+    renderChrome();
+    scheduleSetupPoll();
+  });
   // The keyboard button toggles: a second press hides the on-screen keyboard. Whether it was open
   // is read on press, before the tap can move focus off the hidden input; mousedown is cancelled so a mouse press
   // never steals that focus either.
