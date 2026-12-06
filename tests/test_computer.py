@@ -139,11 +139,20 @@ class ComputerFrontendOptInTest(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec('fastapi') is not None, 'FastAPI not installed')
     def test_plugin_api_mounts_computer_routes_without_double_prefix(self):
         import importlib.util
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
         spec = importlib.util.spec_from_file_location("test_hm_plugin_api_routes", PLUGIN_DIR / "dashboard/plugin_api.py")
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        paths = {getattr(r, "path", "") for r in mod.router.routes}
+
+        app = FastAPI()
+        app.include_router(mod.router)
+
+        # OpenAPI schema resolves all mounted HTTP routes across both flat (FastAPI <0.165)
+        # and nested-router (FastAPI >=0.165) internal representations.
+        openapi_paths = set(app.openapi().get("paths", {}).keys())
         for expected in (
             "/computer/status",
             "/computer/start",
@@ -153,10 +162,36 @@ class ComputerFrontendOptInTest(unittest.TestCase):
             "/computer/lease/release",
             "/computer/clipboard",
             "/computer/clipboard-image",
-            "/computer/ws",
         ):
-            self.assertIn(expected, paths)
-            self.assertNotIn(f"/computer{expected}", paths)
+            self.assertIn(expected, openapi_paths)
+            self.assertNotIn(f"/computer{expected}", openapi_paths)
+
+        # Verify live request routing and WebSocket mounting without double-prefixing.
+        client = TestClient(app)
+        resp = client.get("/computer/status")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertIn("running", body)
+        self.assertIn("supported", body)
+        self.assertEqual(client.get("/computer/computer/status").status_code, 404)
+
+        # Walk both flat routes and nested included routers to confirm /computer/ws is mounted once.
+        def _collect_paths(routes, prefix=""):
+            found = set()
+            for r in routes:
+                r_path = getattr(r, "path", None)
+                if r_path is not None:
+                    found.add(prefix + r_path)
+                included = getattr(r, "original_router", None)
+                ctx = getattr(r, "include_context", None)
+                if included is not None:
+                    sub_prefix = prefix + (getattr(ctx, "prefix", "") or "")
+                    found.update(_collect_paths(getattr(included, "routes", ()), sub_prefix))
+            return found
+
+        all_paths = _collect_paths(mod.router.routes)
+        self.assertIn("/computer/ws", all_paths)
+        self.assertNotIn("/computer/computer/ws", all_paths)
 
 if __name__ == "__main__":
     unittest.main()
