@@ -116,20 +116,9 @@ _MD_EMPHASIS_RE = re.compile(r"(?<![\w*~])(\*\*|__|~~|\*|_)(?=\S)(.+?)(?<=\S)\1(
 _MD_SLOT_RE = re.compile("(\\d+)")
 
 
-_ACTIVITY_DIRECTIVE_RE = re.compile(r"\[\[mini:(?:activity|task)\s+.+?\]\](?:\r?\n)?", re.IGNORECASE | re.DOTALL)
-
-
-def strip_activity_directives(text: Any) -> str:
-    """Remove inline [[mini:activity ...]] and [[mini:task ...]] tags emitted for the activity tracker."""
-    value = "" if text is None else str(text)
-    if "[[mini:" not in value.lower():
-        return value
-    return _ACTIVITY_DIRECTIVE_RE.sub("", value)
-
-
 def plain_markdown(text: Any) -> str:
     """Markdown marks removed where they format, kept where they are part of the text. Line breaks are kept."""
-    value = strip_activity_directives("" if text is None else str(text))
+    value = "" if text is None else str(text)
     kept: list[str] = []
 
     def keep(literal: str) -> str:

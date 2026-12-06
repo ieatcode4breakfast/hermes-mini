@@ -7,7 +7,7 @@
 //  - after gateway.ready the client advertises client.capabilities {server_requests: true}, otherwise the
 //    backend treats it as an old client and fails approvals and clarify immediately
 
-import { displayText, failureText, turnFailureText, stripActivityDirectives, createDirectiveParser, extractActivityDirectives } from "./message-policy.js";
+import { displayText, failureText, turnFailureText } from "./message-policy.js";
 import { localImagePath, mediaTags } from "./media-path.js";
 import { render as renderMarkdown, enhance, copyText, makeCopyButton, COPY_ICON } from "./md.js";
 import { createDrawer, sourceLabel, HIDDEN_SOURCES } from "./drawer.js";
@@ -162,7 +162,6 @@ const state = {
   streaming: false,
   turn: null, // { row, bubble, text, raf }
   narration: newNarrationState(),
-  directiveParser: null,
   cards: new Map(), // server request id -> { el, method, params, ... }
   attachments: [], // { file, kind: "image" | "file", url }
   pastes: [], // collapsed large pastes: { label, text }. The label stays in the textarea and the text is swapped back in on send.
@@ -480,8 +479,6 @@ function clearLog({ keepDictation = false } = {}) {
     state.turn = null;
   }
   connCards.clear();
-  state.directiveParser = null;
-  state.bufferedText = "";
   if (typeof activity !== "undefined") activity.clearLogState();
   els.log.replaceChildren(emptyState);
 }
@@ -1714,13 +1711,10 @@ function seedInflight(inflight) {
     text = text.slice(covered.length);
   }
   // Chunks after this pick up their place from the first one that arrives (streamChunk adopts its offset).
-  state.directiveParser = createDirectiveParser();
-  const seededParsed = state.directiveParser.feed(text);
   state.stream = { turnId: inflight.turn_id || null, segment: 0, applied: 0, seeded: true };
-  const seededClean = seededParsed.text.replace(/^\s+/, "");
-  if (!seededClean) return;
+  if (!text.trim()) return;
   const turn = ensureTurn();
-  turn.text = seededClean;
+  turn.text = text.replace(/^\s+/, "");
   turn.seeded = true;
   scheduleTurnPaint(turn);
 }
@@ -5382,7 +5376,6 @@ function startStreamingReveal(turn, fullText) {
 
 function finishTurn() {
   state.bufferedText = "";
-  state.directiveParser = null;
   state.expectSteerAck = false;
   const turn = state.turn;
   state.streaming = false;
@@ -5515,6 +5508,14 @@ function narrationPrefersReducedMotion() {
   }
 }
 
+function narrationPush(event) {
+  const n = state.narration;
+  n.events.push(event);
+  if (n.events.length > NARRATION_MAX_EVENTS) n.events = n.events.slice(-NARRATION_MAX_EVENTS);
+  n.dirty = true;
+  scheduleNarration();
+}
+
 function showNarration(text, turn) {
   if (!text || /^\s*working on it\b/i.test(text)) return; // never show the generic filler, from either layer
   if (activity.onStatusLine(text)) return;
@@ -5565,21 +5566,46 @@ function hideNarration() {
   }
 }
 
-function applyActivityDirectives(directives) {
-  if (!Array.isArray(directives) || !directives.length || state.hiddenTurn) return;
-  const hasOpening = Boolean(!activity.hasActiveTree() && state.turn && state.turn.text && state.turn.text.trim());
-  if (hasOpening) state.turn.openingBeforeTree = true;
-  const turn = state.turn || (state.streaming ? ensureTurn() : null);
-  activity.ensureActiveTree({
-    insertBefore: hasOpening ? null : (turn ? turn.row : null),
-    afterEl: hasOpening ? turn.row : lastLogBubbleRow(),
-    turnId: state.stream?.turnId || null,
-    allowFallback: false,
-  });
-  for (const item of directives) {
-    if (!item || !item.value) continue;
-    if (item.kind === "task") activity.onDirective({ title: item.value });
-    else if (item.kind === "activity") activity.onDirective({ step: item.value });
+function scheduleNarration() {
+  const n = state.narration;
+  if (n.timer || !state.streaming) return;
+  n.timer = setTimeout(() => {
+    n.timer = 0;
+    if (!state.streaming) return;
+    if (n.dirty && !n.inflight && !document.hidden) void requestNarration();
+    scheduleNarration();
+  }, NARRATION_INTERVAL_MS);
+}
+
+async function requestNarration() {
+  const n = state.narration;
+  const token = n.token;
+  const events = n.events.slice(-NARRATION_MAX_EVENTS);
+  if (n.thinking) events.push({ kind: "thinking", text: n.thinking.slice(-400) });
+  n.inflight = true;
+  n.calls += 1;
+  n.dirty = false;
+  try {
+    const data = await api("/api/plugins/hermes-mini/narrate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        request: n.request.slice(0, 300),
+        events,
+        previous: n.previous.slice(-3),
+      }),
+    });
+    if (token !== n.token || !state.streaming) return;
+    const line = typeof data?.line === "string" ? data.line.trim() : "";
+    if (!line) return;
+    n.previous.push(line);
+    if (n.previous.length > 3) n.previous.shift();
+    const turn = state.turn;
+    if (turn) showNarration(line, turn);
+  } catch {
+    /* narration is cosmetic: a failed call just leaves the Layer 1 label */
+  } finally {
+    n.inflight = false;
   }
 }
 
@@ -5640,7 +5666,6 @@ function onEvent(event) {
       state.sealedSegment = "";
       state.stoppedByUser = false;
       state.expectSteerAck = false;
-      state.directiveParser = createDirectiveParser();
       activity.startTurn(payload.turn_id || null);
       const n = state.narration;
       n.token += 1;
@@ -5668,41 +5693,31 @@ function onEvent(event) {
         updateComposer();
         break;
       }
-      if (!state.directiveParser) state.directiveParser = createDirectiveParser();
-      const parsed = state.directiveParser.feed(chunk.text);
-      const visibleChunk = parsed.text;
-      const hadActiveTree = activity.hasActiveTree();
-      // If visible prose precedes the first directive in the same chunk, append it to the opening bubble
-      // BEFORE opening the activity tree so the opening reply is never truncated mid-sentence.
-      if (visibleChunk && (!hadActiveTree || state.expectSteerAck)) {
-        const turn = ensureTurn();
-        if (hadActiveTree && state.expectSteerAck) {
-          activity.finalizeActiveForBubble({ rowEl: turn.row });
-          state.expectSteerAck = false;
-        }
-        hideNarration();
-        turn.text += visibleChunk;
-        scheduleStreamPauseThinking(turn);
-        scheduleTurnPaint(turn);
-      } else if (visibleChunk) {
-        state.bufferedText = (state.bufferedText || "") + visibleChunk;
+      if (activity.hasActiveTree() && !state.expectSteerAck) {
+        // Never stream mid-turn text live into a bubble while the activity tree is running:
+        // buffer it silently until message.interim / tool.start (paraphrased into the tree)
+        // or message.complete (drawn cleanly as the final answer bubble).
+        state.bufferedText = (state.bufferedText || "") + chunk.text;
+        updateComposer();
+        break;
       }
-      if (parsed.directives.length) applyActivityDirectives(parsed.directives);
+      const turn = ensureTurn();
+      if (activity.hasActiveTree() && state.expectSteerAck) {
+        activity.finalizeActiveForBubble({ rowEl: turn.row });
+        state.expectSteerAck = false;
+      }
+      // Assistant text has started: the narration line steps aside until the next tool round.
+      hideNarration();
+      turn.text += chunk.text;
+      scheduleStreamPauseThinking(turn);
+      scheduleTurnPaint(turn);
       updateComposer();
       break;
     }
     case "message.complete": {
-      let flushedTail = "";
-      if (state.directiveParser) {
-        const flushed = state.directiveParser.flush();
-        if (flushed.directives.length) applyActivityDirectives(flushed.directives);
-        flushedTail = flushed.text || "";
-        state.directiveParser = null;
-      }
-      const buffered = ((state.bufferedText || "") + flushedTail).trim();
+      const buffered = (state.bufferedText || "").trim();
       state.bufferedText = "";
-      const rawCandidate = (typeof payload.text === "string" && payload.text.trim()) ? payload.text : (buffered || null);
-      const rawText = rawCandidate ? stripActivityDirectives(rawCandidate).trim() : null;
+      const rawText = (typeof payload.text === "string" && payload.text.trim()) ? payload.text : (buffered || null);
       const text = rawText && displayText(rawText) ? rawText : null;
       if (state.hiddenTurn || (text && isSilenceMarker(text))) {
         // A hidden turn, or "NO_REPLY" and friends (the agent chose not to answer, usually a background-task
@@ -5773,31 +5788,13 @@ function onEvent(event) {
         stream.segment = payload.segment + 1;
         stream.applied = 0;
       }
-      const rawInterim = typeof payload.text === "string" ? payload.text.trim() : "";
-      if (!rawInterim || isSilenceMarker(rawInterim) || state.hiddenTurn) break;
-      const interimParsed = extractActivityDirectives(rawInterim);
-      const hadActiveTree = activity.hasActiveTree();
-      const text = interimParsed.text;
-      if (!text || isSilenceMarker(text)) {
-        if (interimParsed.directives.length) applyActivityDirectives(interimParsed.directives);
-        state.bufferedText = "";
-        touchTurn();
-        break;
-      }
+      const text = typeof payload.text === "string" ? payload.text.trim() : "";
+      if (!text || isSilenceMarker(text) || state.hiddenTurn) break;
       const shown = displayText(text);
       const hasMedia = /MEDIA:|!\[[^\]]*\]\([^)]+\)/i.test(text);
-      if (hadActiveTree && !state.expectSteerAck && !hasMedia && shown) {
-        if (interimParsed.directives.length) applyActivityDirectives(interimParsed.directives);
+      if (activity.hasActiveTree() && !state.expectSteerAck && !hasMedia && shown) {
         state.bufferedText = "";
-        if (state.turn && state.turn.openingBeforeTree) {
-          state.turn.openingBeforeTree = false;
-          state.turn.text = text;
-          sealSegment();
-          touchTurn();
-          break;
-        }
-        const dupOpening = Boolean(state.sealedSegment && squashSpace(shown) === squashSpace(state.sealedSegment));
-        if (!dupOpening) activity.onInterimNote(shown);
+        activity.onInterimNote(shown);
         if (state.turn && state.turn.row) {
           state.turn.row.remove();
           state.turn = null;
@@ -5822,7 +5819,6 @@ function onEvent(event) {
       }
       sealSegment();
       if (state.streaming) ensureTurn();
-      if (interimParsed.directives.length) applyActivityDirectives(interimParsed.directives);
       touchTurn();
       break;
     }
@@ -5840,20 +5836,15 @@ function onEvent(event) {
       // If text streamed while an activity tree is already active (succeeding interim commentary), fold it into
       // the active tree instead of leaving an extra bubble between tool steps.
       if (activity.hasActiveTree() && !state.expectSteerAck) {
-        if (state.turn && state.turn.openingBeforeTree) {
-          state.turn.openingBeforeTree = false;
-          sealSegment();
-        } else {
-          const pendingText = (state.bufferedText || (state.turn && state.turn.text) || "").trim();
-          state.bufferedText = "";
-          if (pendingText) {
-            const hasMedia = /MEDIA:|!\[[^\]]*\]\([^)]+\)/i.test(pendingText);
-            if (!hasMedia && !isSilenceMarker(pendingText)) {
-              const shown = displayText(pendingText);
-              if (shown) activity.onInterimNote(shown);
-              if (state.turn && state.turn.row) state.turn.row.remove();
-              state.turn = null;
-            }
+        const pendingText = (state.bufferedText || (state.turn && state.turn.text) || "").trim();
+        state.bufferedText = "";
+        if (pendingText) {
+          const hasMedia = /MEDIA:|!\[[^\]]*\]\([^)]+\)/i.test(pendingText);
+          if (!hasMedia && !isSilenceMarker(pendingText)) {
+            const shown = displayText(pendingText);
+            if (shown) activity.onInterimNote(shown);
+            if (state.turn && state.turn.row) state.turn.row.remove();
+            state.turn = null;
           }
         }
       }
@@ -5863,13 +5854,12 @@ function onEvent(event) {
       // Tool names are never shown. Text written before the first tool becomes its own bubble (sealSegment).
       sealSegment();
       const turn = state.turn || (state.streaming ? ensureTurn() : null);
-      const label = "";
+      const label = narrationLabel(payload.name);
       activity.ensureActiveTree({
         insertBefore: turn ? turn.row : null,
         afterEl: lastLogBubbleRow(),
         turnId: state.stream?.turnId || null,
         label,
-        allowFallback: false,
       });
       activity.onToolStart(payload.name, payload.args, label, payload);
       if (state.turn) paintTurn(state.turn);

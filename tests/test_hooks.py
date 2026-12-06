@@ -325,7 +325,7 @@ class RegistrationTest(HookTestCase):
         for hook in ("pre_tool_call", "pre_approval_request", "on_human_input_request",
                      "post_llm_call", "pre_llm_call", "transform_tool_result"):
             self.assertIn(hook, calls)
-        self.assertNotIn("aux:hermes_mini_narration", calls)
+        self.assertIn("aux:hermes_mini_narration", calls)
         self.assertIn("platform", calls)
 
 

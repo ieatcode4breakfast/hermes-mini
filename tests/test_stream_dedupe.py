@@ -66,7 +66,7 @@ process.stdout.write(JSON.stringify(out));
         delta = self.case("message.delta")
         self.assertLess(delta.index("if (state.hiddenTurn) {"), delta.index("streamChunk(state.stream, payload)"))
         self.assertIn("if (chunk.seal) sealSegment();", delta)
-        self.assertIn("turn.text += visibleChunk;", delta)
+        self.assertIn("turn.text += chunk.text;", delta)
         self.assertNotIn("turn.text += payload.text;", delta)
 
     def test_start_and_interim_keep_the_cursor(self):
@@ -102,8 +102,6 @@ const turnObj = { text: '', seeded: false };
 const ensureTurn = () => turnObj;
 const scheduleTurnPaint = (t) => painted.push(t.text);
 const messageText = (r) => r.text || '';
-const stripActivityDirectives = (t) => String(t || '');
-const createDirectiveParser = () => ({ feed: (t) => ({ text: t, directives: [] }), flush: () => ({ text: '', directives: [] }) });
 
 // 1. seedInflight adopts inflight.turn_id and streamChunk syncs offset cleanly on first stamped delta
 seedInflight({ turn_id: 'turn-42', assistant: 'Part 1 ' });
@@ -158,14 +156,13 @@ const ensureTurn = () => ({ row: {} });
 const scheduleTurnPaint = () => {};
 const updateComposer = () => {};
 const showRemoteUserMessage = () => {};
-const createDirectiveParser = () => ({ feed: (t) => ({ text: t, directives: [] }), flush: () => ({ text: '', directives: [] }) });
-const runStart = new Function('payload', 'state', 'activity', 'ensureTurn', 'scheduleTurnPaint', 'updateComposer', 'showRemoteUserMessage', 'createDirectiveParser', `
+const runStart = new Function('payload', 'state', 'activity', 'ensureTurn', 'scheduleTurnPaint', 'updateComposer', 'showRemoteUserMessage', `
   switch ("message.start") {
     case "message.start": {
 """ + start_case + r"""
   }
 `);
-runStart({ turn_id: 'turn-fresh', message: 'hi' }, state, activity, ensureTurn, scheduleTurnPaint, updateComposer, showRemoteUserMessage, createDirectiveParser);
+runStart({ turn_id: 'turn-fresh', message: 'hi' }, state, activity, ensureTurn, scheduleTurnPaint, updateComposer, showRemoteUserMessage);
 assert.deepEqual(started, ['turn-fresh'], 'a fresh turn must still start its own activity tree');
 assert.equal(state.stream.turnId, 'turn-fresh');
 """

@@ -114,6 +114,56 @@ core = _sibling("hermes_mini_core", "mini_core.py")
 _policy = _sibling("hermes_mini_message_policy", "message_policy.py")
 
 MAX_BODY_BYTES = 8 * 1024
+MAX_NARRATE_BODY_BYTES = 16 * 1024
+MAX_EVENTS = 12
+MAX_TREE_PREVIOUS = 20
+MAX_REQUEST_CHARS = 300
+MAX_ARG_CHARS = 200
+MAX_THINKING_CHARS = 400
+MAX_LINE_CHARS = 90
+MAX_TREE_TITLE_CHARS = 90
+MAX_TREE_STEP_CHARS = 110
+
+
+def _narration_system_prompt() -> str:
+    return (
+        f"You narrate, for a non-technical person, what their assistant {core.agent_identity()['name']} is doing right now. "
+        "Write ONE short line, at most 10 words, present continuous, ending with an ellipsis, warm and "
+        "plain (e.g. 'Comparing tonight's prices with your last statement…'). No tool names, code, file "
+        "paths, IDs or jargon. Say only what the activity shows; never invent results or numbers. Don't "
+        "repeat the previous lines; describe the newest step. Output only the line."
+    )
+
+
+def _narration_tree_system_prompt(has_title: bool) -> str:
+    name = core.agent_identity()["name"]
+    base = (
+        f"You narrate a collapsible task outline for a non-technical person watching their assistant {name}. "
+        "Write plain everyday English in present continuous tense (for example, 'Comparing features of popular "
+        "self-hosted applications' or 'Checking Bitwarden Docker memory usage and mobile app notes'). "
+        "Never use tool names, code, URLs, file paths, IDs, or jargon, never invent results or numbers, and "
+        "never end lines with ellipses or periods. "
+    )
+    if not has_title:
+        return (
+            base
+            + 'Output ONLY valid JSON matching {"title": "<overall task title, 4-8 words>", '
+            '"step": "<current specific subject or milestone, 5-12 words>"}.'
+        )
+    return (
+        base
+        + "Compare the newest activity against the steps already listed. "
+        "Add a new, concrete step whenever the assistant takes a distinct new action "
+        "(such as running a new search, opening a specific page or source, pulling or inspecting a photo or file, "
+        "running a calculation or script, verifying a detail, or moving to the next item). "
+        "Prefer specific, granular updates over lumping several actions together; stay quiet ONLY if the newest "
+        "activity is an exact repeat or retry of the last step already listed. "
+        'Output ONLY valid JSON: either {"step": "<specific current action, 5-12 words>"} or {"step": null}.'
+    )
+
+
+NARRATION_MAX_TOKENS = 120
+NARRATION_TIMEOUT = 10.0
 
 # Web Push endpoints we accept. Everything else is refused so this route cannot be used to make the
 # dashboard POST to arbitrary hosts.
@@ -182,6 +232,258 @@ async def _json_body(request: Request) -> tuple[dict[str, Any] | None, JSONRespo
         return None, JSONResponse({"detail": "invalid json"}, status_code=400)
     return body, None
 
+
+def _null(status_code: int = 200) -> JSONResponse:
+    return JSONResponse({"line": None}, status_code=status_code)
+
+
+def _clip(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        value = "" if value is None else str(value)
+    value = value.strip()
+    return value[:limit]
+
+
+def _clean_line(raw: Any) -> str | None:
+    """First line, no markdown/quote wrapper, <= 90 chars, ending in an ellipsis."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.replace("\r", "\n").split("\n", 1)[0].strip()
+    text = text.lstrip("#>*-• ").strip()
+    text = text.strip("\"'`“”‘’*_ ").strip()
+    if not text:
+        return None
+    text = " ".join(text.split())
+    if text.endswith("..."):
+        text = text[:-3].rstrip()
+    if text.endswith("…"):
+        text = text[:-1].rstrip()
+    if len(text) > MAX_LINE_CHARS - 1:
+        text = text[: MAX_LINE_CHARS - 1].rstrip()
+    if not text:
+        return None
+    return text + "…"
+
+
+def _build_user_message(body: dict[str, Any]) -> str:
+    parts: list[str] = []
+    request = _clip(body.get("request"), MAX_REQUEST_CHARS)
+    if request:
+        parts.append(f"The person asked: {request}")
+    lines: list[str] = []
+    events = body.get("events")
+    if isinstance(events, list):
+        for event in events[-MAX_EVENTS:]:
+            if not isinstance(event, dict):
+                continue
+            kind = _clip(event.get("kind"), 20)
+            if kind == "thinking":
+                thought = _clip(event.get("text"), MAX_THINKING_CHARS)
+                if thought:
+                    lines.append(f"- {core.agent_identity()['name']} is thinking: {thought}")
+                continue
+            if kind == "interim":
+                note = _clip(event.get("text"), MAX_THINKING_CHARS)
+                if note:
+                    lines.append(f"- {core.agent_identity()['name']} mid-turn note (paraphrase briefly if new progress, ignore repeated acknowledgments): {note}")
+                continue
+            name = _clip(event.get("name"), 80)
+            if not name:
+                continue
+            status = _clip(event.get("status"), 20) or "running"
+            args = _clip(event.get("args"), MAX_ARG_CHARS)
+            summary = _clip(event.get("summary"), MAX_ARG_CHARS)
+            line = f"- tool {name} ({status})"
+            if args:
+                line += f" args={args}"
+            if summary:
+                line += f" summary={summary}"
+            lines.append(line)
+    if lines:
+        parts.append("Recent activity, oldest first:\n" + "\n".join(lines))
+    previous = body.get("previous")
+    if isinstance(previous, list):
+        kept = [_clip(item, MAX_LINE_CHARS) for item in previous[-3:]]
+        kept = [item for item in kept if item]
+        if kept:
+            parts.append("Already shown (do not repeat):\n" + "\n".join(f"- {item}" for item in kept))
+    return "\n\n".join(parts) or "The assistant is working, between steps."
+
+
+def _clean_activity_line(raw: Any, limit: int = MAX_TREE_STEP_CHARS) -> str | None:
+    """First non-empty line, stripped of markdown/quote wrappers and trailing ellipses/periods."""
+    if not isinstance(raw, str):
+        return None
+    for line in raw.replace("\r", "\n").split("\n"):
+        text = line.strip().lstrip("#>*-• ").strip().strip("\"'`“”‘’*_ ").strip()
+        if text:
+            break
+    else:
+        return None
+    text = " ".join(text.split())
+    while text.endswith(("...", "…", ".")):
+        if text.endswith("..."):
+            text = text[:-3].rstrip()
+        else:
+            text = text[:-1].rstrip()
+    if not text or text.lower().startswith("working on it"):
+        return None
+    if text.lower() in {"null", "none", "no_change", "no change", "same"}:
+        return None
+    if len(text) > limit:
+        text = text[:limit].rstrip()
+    return text or None
+
+
+def _norm_step_key(text: str) -> str:
+    return " ".join(text.lower().rstrip(".,… ").split())
+
+
+def _build_tree_user_message(body: dict[str, Any]) -> str:
+    parts: list[str] = []
+    request = _clip(body.get("request"), MAX_REQUEST_CHARS)
+    if request:
+        parts.append(f"The person asked: {request}")
+    title = _clean_activity_line(body.get("title"), MAX_TREE_TITLE_CHARS)
+    if title:
+        parts.append(f"Current task title: {title}")
+    previous = body.get("previous")
+    if isinstance(previous, list):
+        kept = [_clean_activity_line(item, MAX_TREE_STEP_CHARS) for item in previous[-MAX_TREE_PREVIOUS:]]
+        kept = [item for item in kept if item]
+        if kept:
+            parts.append(
+                "Steps already shown in this tree (do not repeat or rephrase the same subject):\n"
+                + "\n".join(f"- {item}" for item in kept)
+            )
+    lines: list[str] = []
+    events = body.get("events")
+    if isinstance(events, list):
+        for event in events[-MAX_EVENTS:]:
+            if not isinstance(event, dict):
+                continue
+            kind = _clip(event.get("kind"), 20)
+            if kind == "thinking":
+                thought = _clip(event.get("text"), MAX_THINKING_CHARS)
+                if thought:
+                    lines.append(f"- {core.agent_identity()['name']} is thinking: {thought}")
+                continue
+            name = _clip(event.get("name"), 80)
+            if not name:
+                continue
+            status = _clip(event.get("status"), 20) or "running"
+            args = _clip(event.get("args"), MAX_ARG_CHARS)
+            summary = _clip(event.get("summary"), MAX_ARG_CHARS)
+            line = f"- tool {name} ({status})"
+            if args:
+                line += f" args={args}"
+            if summary:
+                line += f" summary={summary}"
+            lines.append(line)
+    if lines:
+        parts.append("Newest activity, oldest first:\n" + "\n".join(lines))
+    if body.get("force"):
+        elapsed = int(body.get("elapsed_s") or 90)
+        parts.append(
+            f"IMPORTANT: {elapsed} seconds have passed since the last update in this tree, so the user may think "
+            "work is stuck. You MUST return a fresh, non-null step describing what is currently in progress, being "
+            "retried, or being checked right now (different from every step already shown — do NOT return null)."
+        )
+    return "\n\n".join(parts) or "The assistant is working."
+
+
+def _parse_tree_narration(raw: Any, *, has_title: bool, previous: list[str]) -> tuple[str | None, str | None]:
+    if not isinstance(raw, str):
+        return None, None
+    text = raw.strip()
+    if not text:
+        return None, None
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", text)
+        text = re.sub(r"\n?```\s*$", "", text).strip()
+    data: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            data = parsed
+    except ValueError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(text[start : end + 1])
+                if isinstance(parsed, dict):
+                    data = parsed
+            except ValueError:
+                data = None
+
+    seen = {_norm_step_key(item) for item in previous if isinstance(item, str) and item.strip()}
+    if data is not None:
+        title = None if has_title else _clean_activity_line(data.get("title"), MAX_TREE_TITLE_CHARS)
+        step = _clean_activity_line(data.get("step"), MAX_TREE_STEP_CHARS)
+        if step and _norm_step_key(step) in seen:
+            step = None
+        return title, step
+
+    step = _clean_activity_line(text, MAX_TREE_STEP_CHARS)
+    if step and _norm_step_key(step) in seen:
+        step = None
+    return None, step
+
+
+@router.post("/narrate")
+async def narrate(request: Request):
+    tree_mode = False
+    try:
+        raw = await request.body()
+        if len(raw) > MAX_NARRATE_BODY_BYTES:
+            log.warning("narrate: body too large (%d bytes)", len(raw))
+            return _null(413)
+        try:
+            body = json.loads(raw or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            return _null(400)
+        if not isinstance(body, dict):
+            return _null(400)
+
+        tree_mode = body.get("mode") == "tree"
+        events = body.get("events")
+        has_events = isinstance(events, list) and any(isinstance(e, dict) and (e.get("name") or e.get("text")) for e in events)
+        if not has_events:
+            return JSONResponse({"title": None, "step": None, "line": None}) if tree_mode else _null()
+
+        from agent.plugin_llm import PluginLlm  # public plugin API: the host's model access for plugins
+
+        has_title = bool(_clean_activity_line(body.get("title"), MAX_TREE_TITLE_CHARS)) if tree_mode else False
+        previous = [str(p) for p in (body.get("previous") or []) if isinstance(p, str)][-MAX_TREE_PREVIOUS:]
+        sys_prompt = _narration_tree_system_prompt(has_title) if tree_mode else _narration_system_prompt()
+        user_prompt = _build_tree_user_message(body) if tree_mode else _build_user_message(body)
+
+        # On the plugin's own auxiliary task (registered in __init__.py, low reasoning), so the call follows the
+        # route the person picked for it and no override is needed.
+        result = await PluginLlm(plugin_id=core.PLUGIN_ID).acomplete(
+            [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            max_tokens=NARRATION_MAX_TOKENS,
+            timeout=NARRATION_TIMEOUT,
+            task="hermes_mini_narration",
+            purpose="narration",
+        )
+        content = result.text
+        if tree_mode:
+            title, step = _parse_tree_narration(content, has_title=has_title, previous=previous)
+            return JSONResponse({"title": title, "step": step, "line": step})
+
+        line = _clean_line(content)
+        if not line:
+            log.warning("narrate: model returned no usable line")
+            return _null()
+        return JSONResponse({"line": line})
+    except Exception as exc:  # noqa: BLE001 - narration must never surface as an error to the client
+        log.warning("narrate failed: %s", exc)
+        return JSONResponse({"title": None, "step": None, "line": None}) if tree_mode else _null()
 
 
 # ---------- Web Push ----------

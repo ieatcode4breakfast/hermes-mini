@@ -121,7 +121,7 @@ def _session_meta(session_id: str) -> tuple[str | None, str | None]:
 
 
 # What the app shows: chats from these sources plus the recorded home chat.
-_APP_SOURCES = {"tui"}
+_APP_SOURCES = {"tui", "local", "webapp"}
 
 # Built-in app rule, so a fresh install acknowledges every new message before it starts work. An
 # operator's app-instructions.md is appended after it, never replacing the acknowledgement.
@@ -150,13 +150,6 @@ _DEFAULT_APP_INSTRUCTIONS += (
     "asks about using another Hermes interface. For a failed reply, explain what failed "
     "briefly in ordinary language; suggest sending the message again or starting a new "
     "chat from the menu when appropriate. Do not volunteer configuration or repair commands."
-    "\n[ACTIVITY TRACKER] Whenever you use tools or do multi-step work, update the live activity tracker "
-    "by emitting a brief plain-English tag on its own line right before calling tools: "
-    "[[mini:task <4-8 word overall task title>]] once at the start, and "
-    "[[mini:activity <5-12 words, present continuous, no tool names, paths, or jargon>]] at the start "
-    "AND each time you move to a new phase or subject (for example, moving from researching facts to "
-    "finding photos, inspecting images, or verifying links). Never emit a repeat or retry tag for the "
-    "same step. The app strips these tags from your reply and displays them in the live activity tracker."
 )
 
 # The app's system-prompt section: what this surface is, how jobs are pointed, what it can show,
@@ -188,7 +181,7 @@ full Markdown, inline pictures, and file cards work natively here.
 - Photos and files can be attached; voice messages are transcribed by Hermes' speech-to-text.
 - Approvals and clarifying questions appear as cards there, and push to their phone.
 - If they enabled the bell, they get a push when a reply finishes.
-- A live activity tracker shows your progress while you work, and they can steer with another message.
+- A short live narration runs while you work, and they can steer with another message.
 - They keep a to-do list in the app. When the to-do list comes up, check the in-app list
   first, not `todo_list` (your own working plan).
 - An optional Computer pane shows your desktop when the operator installed it.
@@ -234,13 +227,7 @@ _APP_STYLE_PROMPT = """## Talking here
 
 Answer the way a clear, plain-speaking person would: the point first, then why it matters, then
 what to do. One idea per sentence, short paragraphs. No filler, no recap of their question, and
-no narrating your steps in your visible reply.
-- Live activity updates: When using tools or doing multi-step work, emit a brief plain-English tag
-  on its own line ONLY when moving to a genuinely new milestone or subject:
-  `[[mini:activity <5-12 words, present continuous, no tool names, paths, or jargon>]]` (and
-  optionally `[[mini:task <4-8 word overall task title>]]` once at the start). Never emit a repeat
-  or retry tag for the same step. Hermes Mini strips these tags from your reply and shows them in
-  the live activity tracker.
+no narrating your steps.
 - Talk about what the person sees and what it means for them, not how it is built. Assume they
   do not read code or paths. Do not bring up code, commands, file paths, settings, error messages,
   tool or service names, servers, models, or implementation details on your own, and do not offer
@@ -394,8 +381,7 @@ def _post_llm_call(*args: Any, **kwargs: Any) -> None:
                 tc = last.get("tool_calls")
                 if tc and str(tc) not in ("", "[]"):
                     return None
-        raw_response = kw.get("assistant_response")
-        response = mini_core.strip_activity_directives(raw_response).strip() if raw_response else ""
+        response = kw.get("assistant_response")
         if not response or _is_silence(response):
             return None
         chat = _app_chat(kw.get("session_id"), kw.get("task_id"))
@@ -791,6 +777,18 @@ def register(ctx: Any) -> None:
                 )
             except Exception:  # noqa: BLE001 - the hooks keep working without the section
                 log.warning("%s registration failed", section_id, exc_info=True)
+    if hasattr(ctx, "register_auxiliary_task"):
+        try:
+            ctx.register_auxiliary_task(
+                "hermes_mini_narration",
+                display_name="Hermes Mini turn narration",
+                description="Short live progress line while a reply streams in the app",
+                # Low reasoning: one short line, not a turn (the call itself carries no reasoning setting).
+                defaults={"provider": "auto", "model": "", "timeout": 8, "reasoning_effort": "low"},
+                inherit_from="title_generation",
+            )
+        except Exception:  # noqa: BLE001
+            log.warning("auxiliary task registration failed", exc_info=True)
     # The ``hermes-mini`` delivery destination: scheduled jobs land in the app's main chat.
     try:
         _module("hermes_mini_bridge", "bridge.py").register_platform(ctx)

@@ -152,11 +152,9 @@ assert.equal(t1.placeholder, 'Searching the web');
 act.onToolStart('web_fetch', { url: 'https://bitwarden.com' }, 'Reading a webpage…');
 assert.equal(t1.placeholder, 'Searching the web');
 
-// Agent emits inline task + activity directives (zero /narrate calls)
-act.onDirective({ title: 'Comparing self-hosted apps', step: 'Checking Bitwarden features and Docker footprint' });
-// Exact normalized duplicate step is collapsed automatically
-assert.equal(act.onDirective({ step: 'Checking Bitwarden features and Docker footprint.' }), false);
-assert.equal(calls.some((c) => c.url.endsWith('/narrate')), false);
+// Simulate AI narrator response delivering title + step 1
+nextNarrate = { title: 'Comparing self-hosted apps', step: 'Checking Bitwarden features and Docker footprint' };
+await new Promise((r) => setTimeout(r, 1700));
 assert.equal(t1.title, 'Comparing self-hosted apps');
 assert.deepEqual(t1.steps, ['Checking Bitwarden features and Docker footprint']);
 assert.equal(t1.placeholder, '');
@@ -288,20 +286,21 @@ actImg.setRequest('Check screenshots');
 actImg.startTurn('t-img');
 const it = actImg.ensureActiveTree({ insertBefore: tailImg, label: 'Looking at an image' });
 actImg.onToolComplete('vision_analyze', { image_url: '/tmp/live1.png' }, 'ok', { image_path: '/tmp/live1.png' });
-actImg.onDirective({ title: 'Checking photos', step: 'Inspecting Bitwarden screenshots' });
+await new Promise((r) => setTimeout(r, 600));
 assert.deepEqual(it.steps, ['Inspecting Bitwarden screenshots']);
 assert.deepEqual(it.stepImages, [['/tmp/live1.png']]);
 
-// No new directive on same subject while checking a second image -> merges onto step 0
+// Narrator stays quiet (step: null) on same subject while checking a second image -> merges onto step 0
+imgNarrateResp = { step: null };
 actImg.onToolComplete('vision_analyze', { image_url: '/tmp/gone.png' }, 'ok', { image_path: '/tmp/gone.png' });
-await new Promise((r) => setTimeout(r, 600));
+await new Promise((r) => setTimeout(r, 4200));
 assert.deepEqual(it.steps, ['Inspecting Bitwarden screenshots']);
 assert.deepEqual(it.stepImages, [['/tmp/live1.png', '/tmp/gone.png']]);
 
-// Move to second subject -> directive announces step 1, then tool attaches /tmp/live2.png to step 1
-actImg.onDirective({ step: 'Inspecting Linkwarden screenshots' });
+// Move to second subject -> attaches /tmp/live2.png to step 1 instead of step 0
+imgNarrateResp = { step: 'Inspecting Linkwarden screenshots' };
 actImg.onToolComplete('vision_analyze', { image_url: '/tmp/live2.png' }, 'ok', { image_path: '/tmp/live2.png' });
-await new Promise((r) => setTimeout(r, 400));
+await new Promise((r) => setTimeout(r, 4200));
 assert.deepEqual(it.steps, ['Inspecting Bitwarden screenshots', 'Inspecting Linkwarden screenshots']);
 assert.deepEqual(it.stepImages, [['/tmp/live1.png', '/tmp/gone.png'], ['/tmp/live2.png']]);
 
@@ -480,7 +479,7 @@ actUrl.startTurn('t-url');
 const ut = actUrl.ensureActiveTree({ insertBefore: tailUrl, label: 'Reading web page' });
 actUrl.onToolStart('web_extract', { urls: ['https://en.wikipedia.org/wiki/Michael_Fassbender'] }, 'Reading web page');
 actUrl.onToolComplete('vision_analyze', { image_url: '/tmp/portrait.png' }, 'ok', { image_path: '/tmp/portrait.png' });
-actUrl.onDirective({ title: 'Checking sources & photos', step: 'Reading biography and checking portraits' });
+await new Promise((r) => setTimeout(r, 600));
 assert.deepEqual(ut.steps, ['Reading biography and checking portraits']);
 assert.deepEqual(ut.stepUrls, [['https://en.wikipedia.org/wiki/Michael_Fassbender']]);
 assert.deepEqual(ut.stepImages, [['/tmp/portrait.png']]);
@@ -500,16 +499,17 @@ assert.equal(linkNode.children[0].className, 'activity-url-text');
 assert.equal(linkNode.children[0].textContent, 'en.wikipedia.org/wiki/Michael_Fassbender');
 
 // Quiet poll merges a second opened URL onto step 0, then new subject attaches URL to step 1
+urlNarrateResp = { step: null };
 actUrl.onToolComplete('browser_exec', { code: 'goto_url("https://www.imdb.com/name/nm1055413/")' }, 'ok');
-await new Promise((r) => setTimeout(r, 600));
+await new Promise((r) => setTimeout(r, 4200));
 assert.deepEqual(ut.stepUrls, [[
   'https://en.wikipedia.org/wiki/Michael_Fassbender',
   'https://www.imdb.com/name/nm1055413/',
 ]]);
 
-actUrl.onDirective({ step: 'Checking awards history' });
+urlNarrateResp = { step: 'Checking awards history' };
 actUrl.onToolComplete('web_extract', { urls: ['https://www.oscars.org/oscars'] }, 'ok');
-await new Promise((r) => setTimeout(r, 400));
+await new Promise((r) => setTimeout(r, 4200));
 assert.deepEqual(ut.stepUrls, [
   ['https://en.wikipedia.org/wiki/Michael_Fassbender', 'https://www.imdb.com/name/nm1055413/'],
   ['https://www.oscars.org/oscars'],
@@ -1028,9 +1028,9 @@ assert.ok(initPut, 'newly created running tree without steps must be persisted i
 assert.equal(initPut.body.status, 'running');
 assert.equal(initPut.body.title, 'Inspect the database');
 assert.equal(initPut.body.stop_reason, null);
-// Agent directive title supersedes provisional title
+// AI title still supersedes provisional title once /narrate answers
 stopAct.onToolStart('sql_query', { q: 'SELECT 1' }, 'Running query');
-stopAct.onDirective({ title: 'Database inspection', step: 'Checking tables' });
+await new Promise((r) => setTimeout(r, 1700));
 assert.equal(liveNoSteps.title, 'Database inspection');
 assert.deepEqual(liveNoSteps.steps, ['Checking tables']);
 
@@ -1081,7 +1081,7 @@ assert.ok(restoredLive, 'running tree must restore');
 assert.equal(restoredLive.status, 'running');
 assert.equal(restoredLive.needsHeartbeat, true);
 assert.equal(restoredLive.dirty, true);
-assert.equal(restoredLive.timer, 0, 'restored directive-driven trees must not arm generic fallback timer');
+assert.ok(restoredLive.timer !== 0, 'restoreLiveTree must arm scheduleCheck timer');
 stopAct.abandonActive({ removeDom: true });
 
 // 14e. restoreLiveTree replaces a history-rendered copy of the same tree instead of leaving two
@@ -1104,7 +1104,7 @@ stopHidden = false;
 narrateShouldFail = true;
 stopAct.setRequest('Background failure test');
 stopAct.startTurn('t-bg-1');
-const bgTree = stopAct.ensureActiveTree({ label: 'Checking network', allowFallback: true });
+const bgTree = stopAct.ensureActiveTree({ label: 'Checking network' });
 stopAct.onToolStart('web_fetch', { url: 'https://example.com' }, 'Reading a webpage');
 // Go hidden right as narrate is triggered
 stopHidden = true;
@@ -1121,27 +1121,39 @@ assert.ok(bgTree.timer !== 0, 'onVisibilityChange must rearm timer for active ru
 // Now wait for timer or trigger narrate failure while hidden:
 stopHidden = false;
 stopAct.onToolStart('web_search', { q: 'retry' }, 'Searching');
-// Without agent directives, deterministic local fallback populates a plain-English step with zero /narrate calls
-const fallbackCalls = [];
-const fallbackAct = createActivity({
+// Let the timer fire while visible, then flip stopHidden = true before the async /narrate rejects
+let rejectNarrate;
+const prevApi = stopAct;
+const hiddenNarrateAct = createActivity({
   el: makeNode,
   logEl: makeNode('div', 'log'),
   api: async (url) => {
-    fallbackCalls.push(url);
+    if (url.endsWith('/narrate')) {
+      return new Promise((_, reject) => { rejectNarrate = reject; });
+    }
     return { ok: true };
   },
-  getStoredId: () => 'chat-fb',
-  isHidden: () => false,
+  getStoredId: () => 'chat-hn',
+  isHidden: () => stopHidden,
 });
-fallbackAct.setRequest('Check weather');
-fallbackAct.startTurn('t-fb');
-const fbTree = fallbackAct.ensureActiveTree({ label: 'Searching the web…', allowFallback: true });
-fallbackAct.onToolStart('web_search', { q: 'weather' }, 'Searching the web…');
-await new Promise((r) => setTimeout(r, 850));
-assert.equal(fbTree.title, 'Working on your request');
-assert.deepEqual(fbTree.steps, ['Searching the web']);
-assert.equal(fallbackCalls.some((u) => u.endsWith('/narrate')), false);
-fallbackAct.abandonActive();
+stopHidden = false;
+hiddenNarrateAct.setRequest('Abort while hidden');
+hiddenNarrateAct.startTurn('t-hn');
+const hnTree = hiddenNarrateAct.ensureActiveTree({ label: 'Working' });
+hiddenNarrateAct.onToolStart('web_search', { q: 'x' }, 'Searching');
+await new Promise((r) => setTimeout(r, 750));
+assert.equal(hnTree.inflight, true);
+assert.equal(hnTree.dirty, false);
+stopHidden = true;
+rejectNarrate(new Error('AbortError'));
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(hnTree.inflight, false);
+assert.equal(hnTree.dirty, true, 'aborted/failed /narrate while hidden must restore tree.dirty = true');
+assert.equal(hnTree.timer, 0);
+stopHidden = false;
+hiddenNarrateAct.onVisibilityChange();
+assert.ok(hnTree.timer !== 0, 'returning to foreground must schedule retry');
+hiddenNarrateAct.abandonActive();
 stopAct.abandonActive();
 stopHistAct.abandonActive();
 
@@ -1237,49 +1249,71 @@ class ActivityRouteTest(DisposableHome):
         conn.commit()
         return conn
 
-    def test_narrate_route_removed_and_directives_stripped_across_surfaces(self):
-        # /narrate LLM endpoint is gone: the agent drives activity steps directly
-        r = self.client.post("/api/plugins/hermes-mini/narrate", json={"mode": "tree", "events": [{"kind": "tool", "name": "web_search"}]})
-        self.assertEqual(r.status_code, 404)
+    def test_narrate_tree_mode_and_quiet_no_change(self):
+        fake_llm_mod = types.ModuleType("agent.plugin_llm")
+        responses = [
+            '```json\n{"title": "Comparing self-hosted apps...", "step": "Checking Bitwarden features."}\n```',
+            '{"step": null}',
+            '{"step": "Checking Bitwarden features"}',
+            '{"step": "Checking Linkwarden bookmark sync"}',
+        ]
 
-        # Python core and message_policy strip inline activity/task tags cleanly
-        from pathlib import Path
-        import mini_core
-        import message_policy
-        sample = "[[mini:task Checking weather]]\n[[mini:activity Looking up today's forecast]]\nIt is sunny today."
-        self.assertEqual(mini_core.strip_activity_directives(sample), "It is sunny today.")
-        self.assertEqual(mini_core.plain_markdown(sample), "It is sunny today.")
-        self.assertEqual(message_policy.display_text(sample), "It is sunny today.")
+        class FakeLlm:
+            def __init__(self, **_kw):
+                pass
 
-    @unittest.skipUnless(shutil.which("node"), "node is not installed")
-    def test_js_streaming_directive_parser_strips_without_flicker(self):
-        from pathlib import Path
-        # Streaming JS directive parser handles split chunk boundaries without flicker
-        js_check = r"""
-import assert from 'node:assert/strict';
-import { createDirectiveParser, stripActivityDirectives, displayText } from './dashboard/message-policy.js';
+            async def acomplete(self, *_args, **_kw):
+                return types.SimpleNamespace(text=responses.pop(0))
 
-const p = createDirectiveParser();
-const chunks = ['Hello ', '[[mi', 'ni:task My', ' task]]\n', '[[mini:activity Checking ', 'the forecast]]\n', 'World'];
-let vis = '';
-const dirs = [];
-for (const c of chunks) {
-  const res = p.feed(c);
-  vis += res.text;
-  dirs.push(...res.directives);
-}
-const end = p.flush();
-vis += end.text;
-assert.equal(vis, 'Hello World');
-assert.deepEqual(dirs, [
-  { kind: 'task', value: 'My task' },
-  { kind: 'activity', value: 'Checking the forecast' },
-]);
-assert.equal(stripActivityDirectives('[[mini:activity Step one]]\nAnswer'), 'Answer');
-assert.equal(displayText('[[mini:task T]]\n[[mini:activity S]]\nClean reply'), 'Clean reply');
-"""
-        run = subprocess.run(["node", "--input-type=module", "-e", js_check], cwd=str(Path(__file__).resolve().parents[1]), capture_output=True, text=True)
-        self.assertEqual(run.returncode, 0, run.stderr)
+        fake_llm_mod.PluginLlm = FakeLlm
+        fake_agent_pkg = types.ModuleType("agent")
+        fake_agent_pkg.plugin_llm = fake_llm_mod
+
+        with mock.patch.dict("sys.modules", {"agent": fake_agent_pkg, "agent.plugin_llm": fake_llm_mod}):
+            r1 = self.client.post("/api/plugins/hermes-mini/narrate", json={
+                "mode": "tree",
+                "request": "Compare 8 apps",
+                "title": "",
+                "previous": [],
+                "events": [{"kind": "tool", "name": "web_search", "status": "running"}],
+            })
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r1.json(), {
+                "title": "Comparing self-hosted apps",
+                "step": "Checking Bitwarden features",
+                "line": "Checking Bitwarden features",
+            })
+
+            r2 = self.client.post("/api/plugins/hermes-mini/narrate", json={
+                "mode": "tree",
+                "request": "Compare 8 apps",
+                "title": "Comparing self-hosted apps",
+                "previous": ["Checking Bitwarden features"],
+                "events": [{"kind": "tool", "name": "web_fetch", "status": "done"}],
+            })
+            self.assertEqual(r2.json(), {"title": None, "step": None, "line": None})
+
+            r3 = self.client.post("/api/plugins/hermes-mini/narrate", json={
+                "mode": "tree",
+                "request": "Compare 8 apps",
+                "title": "Comparing self-hosted apps",
+                "previous": ["Checking Bitwarden features"],
+                "events": [{"kind": "tool", "name": "web_fetch", "status": "done"}],
+            })
+            self.assertEqual(r3.json(), {"title": None, "step": None, "line": None})
+
+            r4 = self.client.post("/api/plugins/hermes-mini/narrate", json={
+                "mode": "tree",
+                "request": "Compare 8 apps",
+                "title": "Comparing self-hosted apps",
+                "previous": ["Checking Bitwarden features"],
+                "events": [{"kind": "tool", "name": "web_search", "status": "running"}],
+            })
+            self.assertEqual(r4.json(), {
+                "title": None,
+                "step": "Checking Linkwarden bookmark sync",
+                "line": "Checking Linkwarden bookmark sync",
+            })
 
     def test_activity_store_put_get_delete_and_compaction_resolution(self):
         self._db_with_compaction()
