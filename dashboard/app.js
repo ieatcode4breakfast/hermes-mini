@@ -8828,9 +8828,9 @@ if (window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
   }, { capture: true, passive: true });
 }
 
-// Tools: folds the Edit profile, Computer, Bookmarks and To-do buttons into the Tools button and brings them back.
-// Folded by default; the choice is remembered on this device. While folded, Tools repeats the open to-do count so it is
-// not lost.
+// Tools: folds the Edit profile, Computer, Bookmarks and To-do buttons into the Tools button and acts like a
+// transient popup — always hidden by default, folds away on outside click, Escape, or selecting a tool.
+// While folded, Tools repeats the open to-do count so it is not lost.
 const TOOLS_KEY = "hermes-mini-tools-open";
 const toolsBtn = document.getElementById("toolsBtn");
 const toolsCount = document.getElementById("toolsCount");
@@ -8840,26 +8840,28 @@ function syncToolsCount() {
   toolsCount.textContent = show ? todoCountEl.textContent : "";
   toolsCount.hidden = !show;
 }
-function setToolsOpen(openTools, { remember = true } = {}) {
+function setToolsOpen(openTools) {
   document.body.classList.toggle("tools-open", openTools);
   toolsBtn.setAttribute("aria-expanded", String(openTools));
   syncToolsCount();
-  if (!remember) return;
-  try {
-    if (openTools) localStorage.setItem(TOOLS_KEY, "1");
-    else localStorage.removeItem(TOOLS_KEY);
-  } catch {
-    /* a private window: the choice lasts until reload */
-  }
 }
-let toolsRemembered = false;
-try {
-  toolsRemembered = localStorage.getItem(TOOLS_KEY) === "1";
-} catch {
-  /* unavailable storage: start folded */
-}
-setToolsOpen(toolsRemembered, { remember: false });
+try { localStorage.removeItem(TOOLS_KEY); } catch { /* ignore */ }
+setToolsOpen(false);
 toolsBtn.addEventListener("click", () => { clearBookmarkFlash({ cancelFlyers: true }); setToolsOpen(!document.body.classList.contains("tools-open")); });
+document.querySelectorAll(".fab.fab-tray").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    if (document.body.classList.contains("tools-open")) setToolsOpen(false);
+  });
+});
+document.addEventListener("pointerdown", (event) => {
+  if (!document.body.classList.contains("tools-open")) return;
+  const target = event.target instanceof Element ? event.target : null;
+  if (target && target.closest("#toolsBtn, .fab.fab-tray")) return;
+  setToolsOpen(false);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && document.body.classList.contains("tools-open")) setToolsOpen(false);
+});
 new MutationObserver(syncToolsCount).observe(todoCountEl, { attributes: true, attributeFilter: ["hidden"], childList: true, characterData: true, subtree: true });
 
 // The Scheduled panel: Hermes's scheduled jobs, fetched on every open; pause, resume, delete and

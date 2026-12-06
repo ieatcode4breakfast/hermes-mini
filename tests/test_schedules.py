@@ -123,6 +123,12 @@ class SchedulesPanelTest(unittest.TestCase):
         self.assertIn("body.tools-open #toolsBtn", css)
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         self.assertIn('document.body.classList.toggle("tools-open", openTools)', app)
+        self.assertIn("setToolsOpen(false);", app)
+        self.assertIn('target.closest("#toolsBtn, .fab.fab-tray")', app)
+        markup = (DASHBOARD / "computer" / "markup.js").read_text(encoding="utf-8")
+        screen_css = (DASHBOARD / "computer" / "screen.css").read_text(encoding="utf-8")
+        self.assertIn('d="M12 19l-7-7 7-7"', markup)
+        self.assertNotIn("body.docked #bsBack { visibility: hidden; }", screen_css)
 
     def test_desktop_scrollbars_follow_a_class_not_hover(self):
         css = (DASHBOARD / "style.css").read_text(encoding="utf-8")

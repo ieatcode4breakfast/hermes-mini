@@ -5,7 +5,7 @@ export const botScreenHtml = (NAME) => `
 <section id="botScreen" class="bot-screen" role="dialog" aria-modal="true" aria-labelledby="bsTitle" hidden>
   <header class="bs-bar">
     <button id="bsBack" class="bs-back" type="button" aria-label="Back to chat" title="Back to chat">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg>
     </button>
     <h2 id="bsTitle" class="bs-title"><span class="bs-title-text">Remote Computer</span><svg class="bs-title-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></h2>
   </header>

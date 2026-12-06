@@ -33,11 +33,11 @@ body.bot-screen-open {
 
 .bs-bar {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) 28px;
+  grid-template-columns: 36px minmax(0, 1fr) 36px;
   align-items: center;
   gap: 2px;
   min-height: 48px;
-  padding: 4px max(4px, env(safe-area-inset-left), env(safe-area-inset-right));
+  padding: 4px max(12px, env(safe-area-inset-left), env(safe-area-inset-right));
   background: transparent; /* takes on the page background */
   flex: 0 0 auto;
 }
@@ -45,18 +45,19 @@ body.bot-screen-open {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  min-width: 28px;
-  height: 44px;
+  width: 36px;
+  min-width: 36px;
+  height: 36px;
   padding: 0;
   border: 0;
-  border-radius: 11px;
+  border-radius: 50%;
   background: transparent;
   color: var(--fg); /* white in dark mode, not purple */
   font: inherit;
   cursor: pointer;
 }
-.bs-back svg { width: 24px; height: 24px; }
+.bs-back svg { width: 20px; height: 20px; }
+:where(:root[data-input="mouse"]) .bs-back:hover { background: color-mix(in srgb, var(--fg) 8%, transparent); }
 .bs-back:active { background: var(--zebra); }
 /* Title with the monitor icon after it, same glyph as the top-right button. */
 .bs-title { display: flex; align-items: center; justify-content: center; gap: 8px; }
@@ -375,9 +376,7 @@ body.docked.computer-three-pane .bot-screen.bs-leaving-docked { left: calc(300px
 @media (hover: hover) and (pointer: fine) {
   .bs-host { left: 20px; right: 20px; }
 }
-/* Docked: no X on the pane; CSS hides it. The monitor button beside the chat opens and closes it. Phones and narrow
-   windows show the monitor button in the back slot, with no back arrow, since the computer covers the whole screen there. */
-body.docked #bsBack { visibility: hidden; }
+/* Back button stays visible in both docked and full-screen layouts so returning to chat is always one tap. */
 /* The picture comes first: the title and the control row wait (hidden) until the desktop image is on screen, then
    fade in (screen.js toggles .bs-chrome-wait). */
 .bs-title, .bs-float { transition: opacity 220ms ease-out; }
