@@ -69,6 +69,51 @@ function displaySwitchWarning(message) {
     });
 }
 
+// Providers the app cannot cut off itself. Hermes' model.disconnect removes a saved API key or an OAuth
+// grant, so it only knows its built-in providers: a custom endpoint lives in config.yaml, and the
+// cloud-SDK providers sign with the machine's own credentials (Vertex, Bedrock, Entra ID).
+const NOT_DISCONNECTABLE_AUTH = new Set(["vertex", "aws_sdk", "entra_id", "none"]);
+const DELETE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg>';
+const BACK_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>';
+const CLOSE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+
+function makeDeleteIconButton(row, onClick, extraClass = "") {
+  const btn = document.createElement("button");
+  btn.className = extraClass ? `provider-disconnect ${extraClass}` : "provider-disconnect";
+  btn.type = "button";
+  const label = `Delete ${row.name || row.slug}`;
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+  btn.innerHTML = DELETE_ICON;
+  btn.addEventListener("click", (event) => {
+    event?.stopPropagation?.();
+    onClick(btn);
+  });
+  return btn;
+}
+
+// Your own endpoint: Hermes' generic "custom" entry and every `custom:<name>` one from config.yaml. Hermes'
+// key save only knows its built-in providers, so a key box here could never work.
+export function isCustomProvider(row) {
+  if (!row) return true;
+  const slug = String(row.slug || "").toLowerCase();
+  return Boolean(row.is_user_defined) || slug === "custom" || slug.startsWith("custom:");
+}
+
+// True only when Hermes holds something it can delete for this provider: a saved API key or a login.
+// keyFields is /provider-key-fields (slug -> env var) for every provider Hermes can save a key for;
+// connected rows usually arrive without auth_type, so a known key field is the api_key evidence.
+export function canDisconnect(row, keyFields) {
+  if (!row || row.authenticated !== true) return false;
+  if (isCustomProvider(row)) return false;
+  const auth = String(row.auth_type || "").trim().toLowerCase();
+  if (NOT_DISCONNECTABLE_AUTH.has(auth)) return false;
+  if (auth === "api_key" || auth.startsWith("oauth")) return true;
+  if (auth) return false; // another method Hermes' key save and disconnect pair does not serve
+  const field = (keyFields && Object.hasOwn(keyFields, row.slug) ? keyFields[row.slug] : "") || row.key_env || "";
+  return Boolean(field);
+}
+
 export function createModelPicker({
   rpc,
   api,
@@ -91,6 +136,8 @@ export function createModelPicker({
   let draftLoad = null;
   let options = null; // last model.options payload for the current target
   let optionsKey = "";
+  let keyFields = null; // slug -> env var for every provider Hermes can save a key for (loaded once)
+  let keyFieldsLoad = null;
   let loading = null;
   let loadingKey = "";
   let sheet = null;
@@ -328,6 +375,21 @@ export function createModelPicker({
     return call;
   }
 
+  // The Providers pane and the list's long-press both need the key-field map: it is which providers
+  // Hermes can save a key for, and so which ones it can cut off. A registry lookup, not a live probe.
+  function loadKeyFields() {
+    if (keyFields) return Promise.resolve(keyFields);
+    if (!keyFieldsLoad) {
+      keyFieldsLoad = api("/api/plugins/hermes-mini/provider-key-fields")
+        .then((data) => (keyFields = data?.providers || {}))
+        .catch(() => null) // no map: the button and the long-press simply stay off
+        .finally(() => {
+          keyFieldsLoad = null;
+        });
+    }
+    return keyFieldsLoad;
+  }
+
   function currentCaps() {
     const provider = (options?.providers || []).find((row) => row.slug === info.provider);
     return provider?.capabilities?.[info.model] || null;
@@ -513,25 +575,22 @@ export function createModelPicker({
     scrim.addEventListener("click", close);
 
     const head = node("div", "model-head");
-    const back = node("button", "model-back", "‹");
+    const back = node("button", "model-back");
     back.type = "button";
     back.setAttribute("aria-label", "Back");
+    back.innerHTML = BACK_ICON;
     back.hidden = true;
     back.addEventListener("click", () => showPane("pick"));
     const titleWrap = node("div", "model-title-wrap");
     const title = node("h2", "model-title", "Model");
     const current = node("span", "model-current");
     titleWrap.append(title, current);
-    const refresh = node("button", "model-refresh");
-    refresh.type = "button";
-    refresh.setAttribute("aria-label", "Refresh models");
-    refresh.innerHTML = '<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg>';
-    refresh.addEventListener("click", () => void reload(true));
-    const shut = node("button", "model-close", "×");
+    const shut = node("button", "model-close");
     shut.type = "button";
     shut.setAttribute("aria-label", "Close");
+    shut.innerHTML = CLOSE_ICON;
     shut.addEventListener("click", close);
-    head.append(back, titleWrap, refresh, shut);
+    head.append(back, titleWrap, shut);
 
     const search = node("input", "model-search");
     search.type = "search";
@@ -636,7 +695,7 @@ export function createModelPicker({
 
     sheet.append(head, pick, addPane);
     document.body.append(scrim, sheet);
-    parts = { scrim, back, title, current, refresh, search, list, effort, effortValue, effortRow, controls, fast, fastRow, pick, addPane };
+    parts = { scrim, back, title, current, search, list, effort, effortValue, effortRow, controls, fast, fastRow, pick, addPane };
     modal = createModalLifecycle({
       sheet,
       historyKey: "hermesMiniModel",
@@ -666,7 +725,6 @@ export function createModelPicker({
     parts.pick.hidden = adding;
     parts.addPane.hidden = !adding;
     parts.back.hidden = !adding;
-    parts.refresh.hidden = adding;
     parts.title.textContent = adding ? "Providers" : "Model";
     parts.current.hidden = adding;
     if (!adding) parts.addPane.replaceChildren();
@@ -708,9 +766,12 @@ export function createModelPicker({
     });
   }
 
-  function renderList() {
+  function renderList({ resetExpanded = false } = {}) {
     if (!parts) return;
     const list = parts.list;
+    const expanded = resetExpanded
+      ? new Set()
+      : new Set(Array.from(list.querySelectorAll(".model-group.open")).map((g) => g.dataset.slug).filter(Boolean));
     list.replaceChildren();
     const rows = (options?.providers || []).filter((row) => row.authenticated !== false && (row.models || []).length);
     if (!rows.length) {
@@ -727,7 +788,8 @@ export function createModelPicker({
         displayModelName(m).toLowerCase().includes(query) || row.name.toLowerCase().includes(query));
       if (query && !models.length) continue;
       const group = node("section", "model-group");
-      const open = Boolean(query); // collapsed by default; a search opens the groups it matches
+      group.dataset.slug = row.slug;
+      const open = Boolean(query) || expanded.has(row.slug); // keep groups the user expanded across background refreshes
       group.classList.toggle("open", open);
       const header = node("button", "model-provider");
       header.type = "button";
@@ -742,7 +804,16 @@ export function createModelPicker({
         group.classList.toggle("open", next);
         header.setAttribute("aria-expanded", next ? "true" : "false");
       });
-      addLongPress(header, () => void disconnect(row));
+      const headerRow = node("div", "model-provider-row");
+      headerRow.append(header);
+      // Only where Disconnect can succeed: a custom endpoint or a cloud-SDK provider would just error.
+      if (canDisconnect(row, keyFields)) {
+        addLongPress(header, () => void disconnect(row));
+        headerRow.append(makeDeleteIconButton(row, (btn) => void disconnect(row, { triggerBtn: btn }), "provider-disconnect-row"));
+      }
+      headerRow.addEventListener("click", (event) => {
+        if (event.target === headerRow) header.click();
+      });
       const body = node("div", "model-options");
       const unavailable = new Set(row.unavailable_models || []);
       for (const model of models) {
@@ -760,25 +831,23 @@ export function createModelPicker({
         item.addEventListener("click", () => void pickModel(model, row.slug));
         body.append(item);
       }
-      group.append(header, body);
+      group.append(headerRow, body);
       list.append(group);
     }
     if (!list.children.length) list.append(node("p", "model-empty", "No models match."));
     renderControls();
   }
 
-  async function reload(refresh) {
+  async function reload(refresh, { silent = false } = {}) {
     const viewAtStart = view;
     const targetAtStart = targetKey();
-    if (refresh) parts.refresh.classList.add("spin");
     try {
       await loadOptions(refresh);
     } catch (error) {
-      if (targetKey() === targetAtStart) {
-        pickerError(viewAtStart, "Couldn’t load models. Use Refresh models to try again.", error);
+      if (!silent && targetKey() === targetAtStart) {
+        pickerError(viewAtStart, "Couldn’t load models. Reopen this panel to try again.", error);
       }
-    } finally {
-      parts.refresh.classList.remove("spin");
+      return;
     }
     if (viewAtStart === view && targetKey() === targetAtStart) {
       paintChip();
@@ -786,7 +855,10 @@ export function createModelPicker({
     }
   }
 
-  async function disconnect(row) {
+  // triggerBtn is the visible button on a Providers card (the model list has no button: the same action
+  // is a long-press). fromAddPane refreshes that card in place afterwards, so the row turns into its
+  // disconnected shape without the user leaving the pane.
+  async function disconnect(row, { triggerBtn = null, fromAddPane = false } = {}) {
     const viewAtStart = view;
     const ok = await confirmDialog({
       title: `Disconnect ${row.name || row.slug}?`,
@@ -795,25 +867,32 @@ export function createModelPicker({
       danger: true,
     });
     if (!ok || viewAtStart !== view) return;
+    const query = fromAddPane ? parts?.addPane?.querySelector("input")?.value || "" : "";
+    if (triggerBtn) triggerBtn.disabled = true;
     try {
       await rpc("model.disconnect", { slug: row.slug });
       showToast("Disconnected", "success");
       await reload(false);
+      if (fromAddPane && parts && !parts.addPane.hidden && view === viewAtStart) await openAdd({ query });
     } catch (error) {
       pickerError(viewAtStart, "Couldn’t disconnect the provider.", error);
+    } finally {
+      // The pane refresh above replaces the card, so a detached button is simply left alone.
+      if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false;
     }
   }
 
-  async function openAdd() {
+  // query keeps the search box as it was when the pane is refreshed in place after a disconnect.
+  async function openAdd({ query = "" } = {}) {
     showPane("add");
     const viewAtStart = view;
     const pane = parts.addPane;
     pane.replaceChildren(node("p", "model-empty", "Loading…"));
-    let payload, keyFields;
+    let payload, knownKeyFields;
     try {
-      [payload, keyFields] = await Promise.all([
+      [payload, knownKeyFields] = await Promise.all([
         loadOptions(false, true),
-        api("/api/plugins/hermes-mini/provider-key-fields").catch(() => null),
+        loadKeyFields(),
       ]);
     } catch (error) {
       if (viewAtStart === view) pane.replaceChildren();
@@ -834,13 +913,14 @@ export function createModelPicker({
       cards.append(node("p", "model-empty", "Hermes lists no providers."));
       return;
     }
-    const all = rows.map((row) => ({ row, card: providerCard(row, keyFields?.providers) }));
+    const all = rows.map((row) => ({ row, card: providerCard(row, knownKeyFields) }));
     const none = node("p", "model-empty", "No providers match.");
     const filter = () => {
       const query = search.value.trim().toLowerCase();
       const shown = all.filter(({ row }) => !query || `${row.name || ""} ${row.slug}`.toLowerCase().includes(query));
       cards.replaceChildren(...shown.map(({ card }) => card), ...(shown.length ? [] : [none]));
     };
+    search.value = query;
     search.addEventListener("input", filter);
     filter();
   }
@@ -866,6 +946,11 @@ export function createModelPicker({
     const custom = isCustomProvider(row);
     const catalogField = keyFields && Object.hasOwn(keyFields, row.slug) ? keyFields[row.slug] : "";
     const keyField = catalogField || (row.auth_type === "api_key" ? row.key_env : "");
+    // A key or a login Hermes can delete gets a trash icon button. type="button" keeps it from
+    // ever submitting the key form beside it.
+    const delBtn = canDisconnect(row, keyFields)
+      ? makeDeleteIconButton(row, (btn) => void disconnect(row, { triggerBtn: btn, fromAddPane: true }))
+      : null;
     if (!custom && keyField && (!row.auth_type || row.auth_type === "api_key")) {
       const form = node("form", "provider-form");
       const label = node("label", "provider-label", connected ? "A key is already saved" : keyField);
@@ -879,6 +964,7 @@ export function createModelPicker({
       const save = node("button", "provider-save", connected ? "Update" : "Save");
       save.type = "submit";
       form.append(label, save);
+      if (delBtn) form.append(delBtn);
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
         const key = input.value.trim();
@@ -900,16 +986,14 @@ export function createModelPicker({
       body.append(form);
     } else {
       body.append(setupNote(row, custom, connected));
+      if (delBtn) {
+        const actions = node("div", "provider-actions");
+        actions.append(delBtn);
+        body.append(actions);
+      }
     }
     card.append(header, body);
     return card;
-  }
-
-  // Your own endpoint: Hermes' generic "custom" entry and every `custom:<name>` one from config.yaml. Hermes'
-  // key save only knows its built-in providers, so a key box here could never work.
-  function isCustomProvider(row) {
-    const slug = String(row.slug || "").toLowerCase();
-    return Boolean(row.is_user_defined) || slug === "custom" || slug.startsWith("custom:");
   }
 
   // Hermes handles setup for custom endpoints and providers without a declared API-key method.
@@ -944,13 +1028,25 @@ export function createModelPicker({
   async function open() {
     if (!sheet) build();
     showPane("pick");
+    const viewAtStart = view;
     paintChip(); // fills the current-model label beside the title
     parts.search.value = "";
-    renderList();
+    renderList({ resetExpanded: true });
     // Top layer (popover), scrim first so the sheet sits directly above its own dim.
     const opened = await modal.open();
     if (!opened) return;
-    await reload(false);
+    // Cold open: load the fast cached list first so models appear right away, then live-refresh in the background.
+    // Warm open: key-field map + silent live refresh update in place while keeping any expanded groups open.
+    if (!options) {
+      await Promise.all([reload(false), loadKeyFields()]);
+      if (view !== viewAtStart) return;
+      renderList();
+      void reload(true, { silent: true });
+      return;
+    }
+    await Promise.all([reload(true, { silent: true }), loadKeyFields()]);
+    if (view !== viewAtStart) return;
+    renderList();
   }
 
   function close() {

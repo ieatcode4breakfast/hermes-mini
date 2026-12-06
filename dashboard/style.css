@@ -164,11 +164,11 @@ input, textarea, select { font-family: inherit; }
    textarea keeps its scrollbar hidden (it is an auto-growing pill). The thumb is hidden until the pointer is over its area. Mouse devices only; touch screens get the scroll-only bar below. */
 @media (hover: hover) and (pointer: fine) {
 .log::-webkit-scrollbar, .drawer-list::-webkit-scrollbar, .bubble pre::-webkit-scrollbar, .card pre::-webkit-scrollbar,
-.bubble .table-wrap::-webkit-scrollbar, .tray::-webkit-scrollbar, .todo-list::-webkit-scrollbar, .inbox-list::-webkit-scrollbar, .sched-list::-webkit-scrollbar, .search-results::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
+.bubble .table-wrap::-webkit-scrollbar, .tray::-webkit-scrollbar, .todo-list::-webkit-scrollbar, .inbox-list::-webkit-scrollbar, .sched-list::-webkit-scrollbar, .search-results::-webkit-scrollbar, .model-pane::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
 .log::-webkit-scrollbar-track, .drawer-list::-webkit-scrollbar-track, .bubble pre::-webkit-scrollbar-track,
-.card pre::-webkit-scrollbar-track, .bubble .table-wrap::-webkit-scrollbar-track, .tray::-webkit-scrollbar-track, .todo-list::-webkit-scrollbar-track, .inbox-list::-webkit-scrollbar-track, .sched-list::-webkit-scrollbar-track, .search-results::-webkit-scrollbar-track { background: transparent; }
+.card pre::-webkit-scrollbar-track, .bubble .table-wrap::-webkit-scrollbar-track, .tray::-webkit-scrollbar-track, .todo-list::-webkit-scrollbar-track, .inbox-list::-webkit-scrollbar-track, .sched-list::-webkit-scrollbar-track, .search-results::-webkit-scrollbar-track, .model-pane::-webkit-scrollbar-track { background: transparent; }
 .log::-webkit-scrollbar-thumb, .drawer-list::-webkit-scrollbar-thumb, .bubble pre::-webkit-scrollbar-thumb,
-.card pre::-webkit-scrollbar-thumb, .bubble .table-wrap::-webkit-scrollbar-thumb, .tray::-webkit-scrollbar-thumb, .todo-list::-webkit-scrollbar-thumb, .inbox-list::-webkit-scrollbar-thumb, .sched-list::-webkit-scrollbar-thumb, .search-results::-webkit-scrollbar-thumb {
+.card pre::-webkit-scrollbar-thumb, .bubble .table-wrap::-webkit-scrollbar-thumb, .tray::-webkit-scrollbar-thumb, .todo-list::-webkit-scrollbar-thumb, .inbox-list::-webkit-scrollbar-thumb, .sched-list::-webkit-scrollbar-thumb, .search-results::-webkit-scrollbar-thumb, .model-pane::-webkit-scrollbar-thumb {
   background: transparent; background-clip: padding-box; border: 2px solid transparent; border-radius: 999px;
 }
 /* Hidden until the pointer is over that scrolling area. app.js sets .sb-on on the areas under the mouse: Chrome does
@@ -182,25 +182,26 @@ input, textarea, select { font-family: inherit; }
 .todo-list.sb-on::-webkit-scrollbar-thumb,
 .inbox-list.sb-on::-webkit-scrollbar-thumb,
 .sched-list.sb-on::-webkit-scrollbar-thumb,
-.search-results.sb-on::-webkit-scrollbar-thumb {
+.search-results.sb-on::-webkit-scrollbar-thumb,
+.model-pane.sb-on::-webkit-scrollbar-thumb {
   background: var(--sb-thumb); background-clip: padding-box;
 }
 
 .log::-webkit-scrollbar-thumb:hover, .drawer-list::-webkit-scrollbar-thumb:hover, .bubble pre::-webkit-scrollbar-thumb:hover,
-.card pre::-webkit-scrollbar-thumb:hover, .bubble .table-wrap::-webkit-scrollbar-thumb:hover, .tray::-webkit-scrollbar-thumb:hover, .todo-list::-webkit-scrollbar-thumb:hover, .inbox-list::-webkit-scrollbar-thumb:hover, .sched-list::-webkit-scrollbar-thumb:hover, .search-results::-webkit-scrollbar-thumb:hover {
+.card pre::-webkit-scrollbar-thumb:hover, .bubble .table-wrap::-webkit-scrollbar-thumb:hover, .tray::-webkit-scrollbar-thumb:hover, .todo-list::-webkit-scrollbar-thumb:hover, .inbox-list::-webkit-scrollbar-thumb:hover, .sched-list::-webkit-scrollbar-thumb:hover, .search-results::-webkit-scrollbar-thumb:hover, .model-pane::-webkit-scrollbar-thumb:hover {
   background: var(--sb-thumb-hover); background-clip: padding-box;
 }
 .log::-webkit-scrollbar-corner, .drawer-list::-webkit-scrollbar-corner, .bubble pre::-webkit-scrollbar-corner,
-.card pre::-webkit-scrollbar-corner, .bubble .table-wrap::-webkit-scrollbar-corner, .tray::-webkit-scrollbar-corner, .todo-list::-webkit-scrollbar-corner, .inbox-list::-webkit-scrollbar-corner, .sched-list::-webkit-scrollbar-corner, .search-results::-webkit-scrollbar-corner { background: transparent; }
+.card pre::-webkit-scrollbar-corner, .bubble .table-wrap::-webkit-scrollbar-corner, .tray::-webkit-scrollbar-corner, .todo-list::-webkit-scrollbar-corner, .inbox-list::-webkit-scrollbar-corner, .sched-list::-webkit-scrollbar-corner, .search-results::-webkit-scrollbar-corner, .model-pane::-webkit-scrollbar-corner { background: transparent; }
 .log::-webkit-scrollbar-button, .drawer-list::-webkit-scrollbar-button, .bubble pre::-webkit-scrollbar-button,
-.card pre::-webkit-scrollbar-button, .bubble .table-wrap::-webkit-scrollbar-button, .tray::-webkit-scrollbar-button, .todo-list::-webkit-scrollbar-button, .inbox-list::-webkit-scrollbar-button, .sched-list::-webkit-scrollbar-button, .search-results::-webkit-scrollbar-button { display: none; }
+.card pre::-webkit-scrollbar-button, .bubble .table-wrap::-webkit-scrollbar-button, .tray::-webkit-scrollbar-button, .todo-list::-webkit-scrollbar-button, .inbox-list::-webkit-scrollbar-button, .sched-list::-webkit-scrollbar-button, .search-results::-webkit-scrollbar-button, .model-pane::-webkit-scrollbar-button { display: none; }
 }
 /* Touch screens: Chrome's own overlay bar appears with a scrolling area and only starts fading after the first scroll,
    and it ignores ::-webkit-scrollbar styling. So it is switched off, and back on only while app.js marks the area
    .sb-on (while it scrolls, and 900 ms after): the usual "only while scrolling" phone behaviour. */
 @media not ((hover: hover) and (pointer: fine)) {
-  .log, .drawer-list, .bubble pre, .card pre, .bubble .table-wrap, .tray, .todo-list, .inbox-list, .sched-list, .search-results { scrollbar-width: none; }
-  .log.sb-on, .drawer-list.sb-on, .bubble pre.sb-on, .card pre.sb-on, .bubble .table-wrap.sb-on, .tray.sb-on, .todo-list.sb-on, .inbox-list.sb-on, .sched-list.sb-on, .search-results.sb-on { scrollbar-width: auto; }
+  .log, .drawer-list, .bubble pre, .card pre, .bubble .table-wrap, .tray, .todo-list, .inbox-list, .sched-list, .search-results, .model-pane { scrollbar-width: none; }
+  .log.sb-on, .drawer-list.sb-on, .bubble pre.sb-on, .card pre.sb-on, .bubble .table-wrap.sb-on, .tray.sb-on, .todo-list.sb-on, .inbox-list.sb-on, .sched-list.sb-on, .search-results.sb-on, .model-pane.sb-on { scrollbar-width: auto; }
 }
 
 .app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; height: var(--app-h, 100dvh); }
@@ -2537,22 +2538,22 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
   margin: 0 auto 10px; flex: none;
 }
 .model-sheet.open { transform: none; visibility: visible; transition: transform 340ms var(--ease-out), visibility 0s; }
-.model-head { display: flex; align-items: flex-start; gap: 4px; padding: 0 0 12px 12px; }
+.model-head { display: flex; align-items: center; gap: 6px; padding: 0 4px 12px 12px; }
 .model-title-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
 .model-title { flex: 0 0 auto; }
 .model-title { margin: 0; font-size: 22px; font-weight: 500; line-height: 1.3; }
 .model-current { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 14px; }
 .model-current[hidden] { display: none; }
-.model-back, .model-refresh, .model-close {
-  width: 36px; height: 36px; border: 0; border-radius: 999px; background: transparent; color: var(--muted);
-  font: inherit; font-size: 22px; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center;
+.model-back, .model-close {
+  flex: none; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--muted);
+  cursor: pointer; display: flex; align-items: center; justify-content: center;
 }
-.model-back:active, .model-refresh:active, .model-close:active { background: var(--zebra); color: var(--fg); }
-:where(:root[data-input="mouse"]) :is(.model-back, .model-refresh, .model-close):hover { background: var(--zebra); color: var(--fg); }
-.model-back[hidden], .model-refresh[hidden] { display: none; }
-.model-refresh svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
-.model-refresh.spin svg { animation: model-spin 0.8s linear infinite; }
-@keyframes model-spin { to { transform: rotate(360deg); } }
+.model-back svg, .model-close svg {
+  width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+}
+.model-back:active, .model-close:active { background: var(--zebra); color: var(--fg); }
+:where(:root[data-input="mouse"]) :is(.model-back, .model-close):hover { background: var(--zebra); color: var(--fg); }
+.model-back[hidden] { display: none; }
 .model-pane { display: flex; flex-direction: column; gap: 4px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 0 4px; }
 .model-pane[hidden] { display: none; }
 /* Children of a scrolling flex column must not shrink, or they squash to slivers. */
@@ -2576,7 +2577,18 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
   content: ""; width: 6px; height: 6px; margin: 0 4px 2px auto; flex: 0 0 auto; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
   transform: rotate(45deg); transition: transform 160ms var(--ease-out);
 }
-.model-group.open > .model-provider::after { transform: rotate(-135deg) translate(-1px, -1px); }
+.model-provider-row {
+  display: flex; align-items: center; gap: 4px; width: 100%; padding: 14px 12px 6px; box-sizing: border-box;
+  color: var(--muted); cursor: pointer;
+}
+.model-provider-row > .model-provider { flex: 0 1 auto; min-width: 0; width: auto; padding: 0; }
+.model-provider-row > .model-provider::after { display: none; }
+.model-provider-row::after {
+  content: ""; width: 6px; height: 6px; margin: 0 4px 2px auto; flex: 0 0 auto; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg); transition: transform 160ms var(--ease-out);
+}
+.model-group.open > .model-provider::after,
+.model-group.open > .model-provider-row::after { transform: rotate(-135deg) translate(-1px, -1px); }
 .model-provider-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .provider-connected { font-weight: 400; }
 .model-options, .provider-body { display: none; flex-direction: column; }
@@ -2608,7 +2620,7 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
 .model-add:active { background: color-mix(in srgb, var(--fg) 12%, transparent); }
 .model-controls[hidden] { display: none; }
 .model-controls { display: flex; flex-direction: column; gap: 2px; margin-top: 10px; padding: 8px 12px 0; }
-.model-row.model-effort { gap: 10px; padding: 0 12px 8px; }
+.model-row.model-effort { min-height: 36px; gap: 10px; padding: 0 12px 8px; }
 .model-effort .model-row-label { flex: 0 0 auto; }
 .model-effort-value { margin-left: auto; color: var(--muted); font-size: 14px; font-weight: 500; white-space: nowrap; }
 .model-effort[hidden] { display: none; }
@@ -2618,20 +2630,20 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
 /* Reasoning level meter: five bars rising left to right, lit in the accent up to the level. The whole 36px-tall box is
    the touch target; the bars sit on its baseline. */
 .model-meter {
-  display: flex; align-items: flex-end; justify-content: flex-end; gap: 9px; height: 40px; margin-left: 0; padding: 8px 4px 8px 16px;
+  display: flex; align-items: flex-end; justify-content: flex-end; gap: 6px; height: 36px; margin-left: 0; padding: 0 4px 12px 10px;
   box-sizing: border-box; cursor: pointer; touch-action: none; -webkit-user-select: none; user-select: none; outline: none;
 }
 .model-meter:focus-visible { border-radius: 8px; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
 .model-meter-bar {
-  flex: 0 0 auto; width: 6px; border-radius: 3px; background: color-mix(in srgb, var(--fg) 15%, transparent);
+  flex: 0 0 auto; width: 4px; border-radius: 2px; background: color-mix(in srgb, var(--fg) 15%, transparent);
   transform-origin: bottom;
   transition: background-color 160ms ease, transform 180ms var(--ease-spring);
 }
-.model-meter-bar:nth-child(1) { height: 8px; }
-.model-meter-bar:nth-child(2) { height: 12px; }
-.model-meter-bar:nth-child(3) { height: 16px; }
-.model-meter-bar:nth-child(4) { height: 20px; }
-.model-meter-bar:nth-child(5) { height: 24px; }
+.model-meter-bar:nth-child(1) { height: 5px; }
+.model-meter-bar:nth-child(2) { height: 7px; }
+.model-meter-bar:nth-child(3) { height: 10px; }
+.model-meter-bar:nth-child(4) { height: 12px; }
+.model-meter-bar:nth-child(5) { height: 15px; }
 .model-meter-bar.on {
   background: var(--accent);
   transform: scaleY(1.06);
@@ -2649,13 +2661,31 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
 }
 .provider-key:focus { background: color-mix(in srgb, var(--fg) 9%, var(--bg)); box-shadow: none; }
 .provider-save {
-  height: 32px; padding: 0 14px; border: 0; border-radius: 999px; background: var(--user-gradient); color: #fff;
+  flex-shrink: 0; height: 32px; padding: 0 14px; border: 0; border-radius: 999px; background: var(--user-gradient); color: #fff;
   box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 30%, transparent);
   font: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
 }
 .provider-save:active:not(:disabled) { transform: scale(0.97); }
 .provider-save:disabled { background: color-mix(in srgb, var(--fg) 12%, transparent); color: var(--muted); box-shadow: none; cursor: default; }
 .provider-note { margin: 0 12px 10px; color: var(--muted); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+/* Disconnect: the confirm dialog's red as a quiet pill under the key form or the setup note. Only ever
+   rendered for a provider Hermes can cut off itself, so it always leads to a working action. */
+.provider-actions { display: flex; justify-content: flex-end; padding: 0 12px 10px; }
+.provider-disconnect {
+  flex-shrink: 0; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger);
+  cursor: pointer;
+  transition: opacity 150ms ease, background-color 160ms ease, transform 160ms var(--ease-spring);
+}
+.provider-disconnect svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.provider-disconnect:active:not(:disabled) { transform: scale(0.95); }
+:where(:root[data-input="mouse"]) .provider-disconnect:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 18%, transparent); }
+.provider-disconnect:disabled { background: color-mix(in srgb, var(--fg) 12%, transparent); color: var(--muted); cursor: default; }
+.provider-disconnect-row { width: 26px; height: 26px; background: transparent; }
+:where(:root[data-input="mouse"]) .provider-disconnect-row { opacity: 0; pointer-events: none; }
+:where(:root[data-input="mouse"]) .model-provider-row:hover .provider-disconnect-row:not(:disabled),
+:where(:root[data-input="mouse"]) .model-provider-row:focus-within .provider-disconnect-row:not(:disabled) { opacity: 1; pointer-events: auto; }
 .provider-note p { margin: 0; }
 .provider-note-title { color: var(--fg); font-weight: 600; margin-bottom: 2px !important; }
 .provider-command {
@@ -2665,8 +2695,8 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
 }
 .provider-command:active { transform: scale(0.97); }
 @media (prefers-reduced-motion: reduce) {
-  .model-sheet, .model-sheet.open, .model-provider::after, .approval-tab, .approval-tab-prefix, .model-tab, .model-option, .approval-option, .model-add { transition: none; }
-  .model-refresh.spin svg, .identity:not(.flying):not(.lowering) .avatar, .card:not(.resolved), .todo-check.checked, .inbox-new, .tray .item { animation: none; }
+  .model-sheet, .model-sheet.open, .model-provider::after, .model-provider-row::after, .approval-tab, .approval-tab-prefix, .model-tab, .model-option, .approval-option, .model-add, .provider-disconnect { transition: none; }
+  .identity:not(.flying):not(.lowering) .avatar, .card:not(.resolved), .todo-check.checked, .inbox-new, .tray .item { animation: none; }
   .audio-bar, .audio-play, .audio-down { transition: none; }
   .audio-card.loading-meta .audio-bar { animation: none; }
   .avatar, .media-img, .file-attach, .menu-icon, .jump-latest, .push-btn, .theme-switch button { transition: none; }

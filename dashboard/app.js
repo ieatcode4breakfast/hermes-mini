@@ -8789,7 +8789,7 @@ const search = createSearch({
 // Desktop scrollbars show only while the mouse is over their area, touch ones only while scrolling (style.css .sb-on). Every scrolling area under the
 // pointer gets .sb-on - a code block in the chat lights both - and loses it when the pointer leaves it or the window.
 // A class, not :hover: Chrome does not reliably repaint a styled scrollbar when only the hover state changes.
-const SCROLL_AREAS = ".log, .drawer-list, .bubble pre, .card pre, .bubble .table-wrap, .tray, .bm-list, .todo-list, .inbox-list, .sched-list, .search-results";
+const SCROLL_AREAS = ".log, .drawer-list, .bubble pre, .card pre, .bubble .table-wrap, .tray, .bm-list, .todo-list, .inbox-list, .sched-list, .search-results, .model-pane";
 let scrollbarsLit = [];
 function lightScrollbars(target) {
   const next = [];

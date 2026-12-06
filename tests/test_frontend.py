@@ -519,6 +519,327 @@ class ProviderNoteTest(unittest.TestCase):
         self.assertIn('if (!custom && keyField && (!row.auth_type || row.auth_type === "api_key"))', js)
 
 
+class ProviderDisconnectTest(unittest.TestCase):
+    """A visible Disconnect button on the Providers card, offered only where Hermes can cut the provider
+    off itself: a saved key or a login, never a custom endpoint or a cloud-SDK provider."""
+
+    def setUp(self):
+        self.model = (DASHBOARD / "model.js").read_text(encoding="utf-8")
+        self.css = (DASHBOARD / "style.css").read_text(encoding="utf-8")
+
+    def test_the_button_and_the_long_press_share_one_eligibility_check(self):
+        self.assertIn("export function canDisconnect(row, keyFields)", self.model)
+        card = self.model[self.model.index("function providerCard("):self.model.index("function setupNote(")]
+        self.assertIn("canDisconnect(row, keyFields)", card)
+        self.assertIn("makeDeleteIconButton(row,", card)
+        self.assertIn('btn.type = "button";', self.model)  # never a submit: sits beside Update in the key form
+        self.assertIn("btn.innerHTML = DELETE_ICON;", self.model)
+        render = self.model[self.model.index("function renderList("):self.model.index("async function reload(")]
+        self.assertIn("if (canDisconnect(row, keyFields)) {", render)
+        self.assertIn("provider-disconnect-row", render)
+
+    def test_the_button_uses_the_apps_destructive_style(self):
+        block = self.css[self.css.index(".provider-disconnect {"):]
+        block = block[: block.index("}")]
+        self.assertIn("var(--danger)", block)
+        self.assertIn(".provider-disconnect:disabled", self.css)
+        self.assertIn(".provider-actions", self.css)
+        self.assertIn(':where(:root[data-input="mouse"]) .provider-disconnect-row { opacity: 0; pointer-events: none; }', self.css)
+        self.assertIn(':where(:root[data-input="mouse"]) .model-provider-row:hover .provider-disconnect-row:not(:disabled)', self.css)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_eligibility_allows_saved_keys_and_logins_only(self):
+        script = r"""
+import assert from "node:assert/strict";
+import { canDisconnect, isCustomProvider } from "file://@MODEL_JS@";
+
+const keys = { "opencode-go": "OPENCODE_GO_API_KEY", anthropic: "ANTHROPIC_API_KEY" };
+
+// Connected built-ins with a saved key, with or without a declared auth_type.
+assert.equal(canDisconnect({ slug: "opencode-go", authenticated: true }, keys), true);
+assert.equal(canDisconnect({ slug: "anthropic", authenticated: true, auth_type: "api_key" }, keys), true);
+assert.equal(canDisconnect({ slug: "anthropic", authenticated: true, auth_type: "api_key", key_env: "ANTHROPIC_API_KEY" }, null), true);
+// A login Hermes can revoke.
+for (const auth_type of ["oauth", "oauth_device_code", "oauth_external", "OAuth"]) {
+  assert.equal(canDisconnect({ slug: "nous", authenticated: true, auth_type }, keys), true, auth_type);
+}
+// Nothing saved, nothing to remove.
+assert.equal(canDisconnect({ slug: "openai", authenticated: false, auth_type: "api_key" }, keys), false);
+assert.equal(canDisconnect({ slug: "openai" }, keys), false);
+assert.equal(canDisconnect(null, keys), false);
+// Your own endpoints: config.yaml, and Hermes' key save does not know them.
+for (const row of [
+  { slug: "custom", authenticated: true, is_user_defined: true },
+  { slug: "custom:lab", authenticated: true },
+  { slug: "lab", authenticated: true, is_user_defined: true },
+]) {
+  assert.equal(canDisconnect(row, keys), false, row.slug);
+  assert.equal(isCustomProvider(row), true, row.slug);
+}
+// Cloud SDK credentials are not Hermes' to delete.
+for (const auth_type of ["vertex", "aws_sdk", "entra_id", "none", "local", "virtual"]) {
+  assert.equal(canDisconnect({ slug: "cloud", authenticated: true, auth_type }, keys), false, auth_type);
+}
+// A connected row with an unknown method and no key field is not worth guessing about.
+assert.equal(canDisconnect({ slug: "mystery", authenticated: true }, keys), false);
+process.stdout.write("ok");
+"""
+        script = script.replace("@MODEL_JS@", str(DASHBOARD / "model.js"))
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "ok")
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_card_shows_a_button_and_disconnecting_refreshes_the_pane(self):
+        script = r"""
+import assert from "node:assert/strict";
+
+// ---------- a small DOM: elements, classes, listeners and containment ----------
+let bodyEl = null;
+
+function walk(root, visit) {
+  for (const child of root.children || []) {
+    visit(child);
+    walk(child, visit);
+  }
+}
+
+function matches(el, selector) {
+  if (!el) return false;
+  if (selector.startsWith(".")) return Boolean(el.classList && el.classList.contains(selector.slice(1)));
+  return String(el.tagName || "").toLowerCase() === selector.toLowerCase();
+}
+
+function findAll(root, selector) {
+  const found = [];
+  walk(root, (el) => {
+    if (matches(el, selector)) found.push(el);
+  });
+  return found;
+}
+
+function makeEl(tag) {
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: "",
+    type: "",
+    id: "",
+    placeholder: "",
+    title: "",
+    offsetHeight: 0,
+    dataset: {},
+    style: {},
+    parentNode: null,
+    children: [],
+    _attrs: {},
+    get _types() {
+      return [...listeners.keys()];
+    },
+    classList: {
+      add(...names) { names.forEach((name) => classes.add(name)); },
+      remove(...names) { names.forEach((name) => classes.delete(name)); },
+      toggle(name, on) {
+        if (on === undefined) { if (classes.has(name)) classes.delete(name); else classes.add(name); }
+        else if (on) classes.add(name);
+        else classes.delete(name);
+      },
+      contains(name) { return classes.has(name); },
+    },
+    setAttribute(name, value) { el._attrs[name] = String(value); },
+    getAttribute(name) { return name in el._attrs ? el._attrs[name] : null; },
+    hasAttribute(name) { return name in el._attrs; },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        n.parentNode = el;
+        el.children.push(n);
+      }
+    },
+    replaceChildren(...nodes) {
+      for (const child of el.children) child.parentNode = null;
+      el.children = [];
+      el.append(...nodes);
+    },
+    insertAdjacentHTML() {},
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      const at = list.indexOf(fn);
+      if (at >= 0) list.splice(at, 1);
+    },
+    dispatchEvent(event) { for (const fn of [...(listeners.get(event.type) || [])]) fn(event); return true; },
+    click() { return el.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} }); },
+    focus() {},
+    querySelector(selector) { return findAll(el, selector)[0] || null; },
+    querySelectorAll(selector) { return findAll(el, selector); },
+    contains(other) { let n = other; while (n) { if (n === el) return true; n = n.parentNode; } return false; },
+    closest() { return null; },
+  };
+  Object.defineProperty(el, "className", {
+    get() { return [...classes].join(" "); },
+    set(value) { classes.clear(); String(value || "").split(/\s+/).filter(Boolean).forEach((name) => classes.add(name)); },
+  });
+  Object.defineProperty(el, "isConnected", {
+    get() { let n = el; while (n) { if (n === bodyEl) return true; n = n.parentNode; } return false; },
+  });
+  return el;
+}
+
+bodyEl = makeEl("body");
+globalThis.document = {
+  body: bodyEl,
+  activeElement: null,
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (text) => ({ nodeType: 3, textContent: String(text), parentNode: null }),
+  addEventListener() {},
+  removeEventListener() {},
+  querySelector: () => null,
+  getElementById: () => null,
+};
+globalThis.window = { addEventListener() {}, removeEventListener() {} };
+globalThis.history = { state: null, pushState(state) { this.state = state; }, back() {} };
+globalThis.getComputedStyle = () => ({ lineHeight: "20px" });
+
+const { createModelPicker } = await import("file://@MODEL_JS@");
+
+const settle = async (turns = 16) => {
+  for (let i = 0; i < turns; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+let connected = true;
+const rpcCalls = [];
+const confirms = [];
+const toasts = [];
+let disconnectSawDisabled = null;
+
+const rows = () => [
+  { slug: "opencode-go", name: "OpenCode Go", authenticated: connected, is_current: true, models: ["go/one"], total_models: 1, source: "built-in" },
+  { slug: "nous", name: "Nous Research", authenticated: true, auth_type: "oauth_device_code", models: ["nous/one"], total_models: 1, source: "hermes" },
+  { slug: "vertex", name: "Vertex", authenticated: true, auth_type: "vertex", models: ["google/one"], total_models: 1, source: "hermes" },
+  { slug: "bedrock", name: "Bedrock", authenticated: true, auth_type: "aws_sdk", models: ["aws/one"], total_models: 1, source: "hermes" },
+  { slug: "custom:lab", name: "Lab endpoint", authenticated: true, is_user_defined: true, models: [], total_models: 0, source: "user-config" },
+  { slug: "openai", name: "OpenAI", authenticated: false, auth_type: "api_key", key_env: "OPENAI_API_KEY", models: [], total_models: 0, source: "canonical" },
+];
+
+const chip = makeEl("button");
+const picker = createModelPicker({
+  rpc: async (method, params) => {
+    rpcCalls.push({ method, params });
+    if (method === "model.options") {
+      const providers = params.include_unconfigured
+        ? rows()
+        : rows().filter((row) => row.authenticated !== false && row.models.length);
+      return { model: "opencode-go/go-one", provider: "opencode-go", providers };
+    }
+    if (method === "model.disconnect") {
+      const button = findAll(document.body, ".provider-card").flatMap((c) => findAll(c, ".provider-disconnect"))[0];
+      disconnectSawDisabled = Boolean(button && button.disabled);
+      connected = false;
+      return { slug: params.slug, disconnected: true };
+    }
+    return {};
+  },
+  api: async () => ({ providers: { "opencode-go": "OPENCODE_GO_API_KEY", anthropic: "ANTHROPIC_API_KEY" } }),
+  getSid: () => "sid-1",
+  isDraft: () => false,
+  isBusy: () => false,
+  confirmDialog: async (config) => { confirms.push(config); return true; },
+  showToast: (text, tone) => toasts.push([text, tone]),
+  chip,
+});
+
+// The chip is the sheet's opener (it has no other public open()).
+chip.click();
+await settle(20);
+
+const headerNamed = (name) => findAll(document.body, ".model-provider")
+  .find((header) => findAll(header, ".model-provider-name")[0]?.textContent === name);
+
+// The model list offers the long-press only where Disconnect can succeed.
+assert.ok(headerNamed("OpenCode Go"), "the key-backed provider is listed");
+assert.ok(headerNamed("OpenCode Go")._types.includes("contextmenu"), "a saved key keeps the long-press");
+assert.ok(headerNamed("Nous Research")._types.includes("contextmenu"), "a login keeps the long-press");
+assert.equal(headerNamed("Vertex")._types.includes("contextmenu"), false, "Vertex must not offer it");
+assert.equal(headerNamed("Bedrock")._types.includes("contextmenu"), false, "Bedrock must not offer it");
+
+// The main model list also shows a delete icon on eligible provider rows (always on touch, hover on mouse).
+const listRowDelete = (name) => {
+  const row = findAll(document.body, ".model-provider-row")
+    .find((r) => findAll(r, ".model-provider-name")[0]?.textContent === name);
+  return row ? findAll(row, ".provider-disconnect-row")[0] || null : null;
+};
+assert.ok(listRowDelete("OpenCode Go"), "eligible provider gets a delete icon on the main list");
+assert.ok(listRowDelete("OpenCode Go").innerHTML.includes("<svg"), "uses a trash icon");
+assert.ok(listRowDelete("Nous Research"), "eligible OAuth provider gets a delete icon on the main list");
+assert.equal(listRowDelete("Vertex"), null, "Vertex gets no delete icon on the main list");
+assert.equal(listRowDelete("Bedrock"), null, "Bedrock gets no delete icon on the main list");
+
+// The Providers pane: a button on the cards Hermes can actually cut off.
+findAll(document.body, ".model-add")[0].click();
+await settle(20);
+
+const cardNamed = (name) => findAll(document.body, ".provider-card")
+  .find((card) => findAll(card, ".model-provider-name")[0]?.textContent === name);
+const cardButton = (name) => findAll(cardNamed(name), ".provider-disconnect")[0] || null;
+
+assert.ok(cardButton("OpenCode Go"), "the saved-key provider gets a visible Disconnect button");
+assert.ok(cardButton("Nous Research"), "the OAuth provider gets a visible Disconnect button");
+assert.equal(cardButton("Vertex"), null);
+assert.equal(cardButton("Bedrock"), null);
+assert.equal(cardButton("Lab endpoint"), null, "a custom endpoint gets no button");
+assert.equal(cardButton("OpenAI"), null, "an unconnected provider gets no button");
+assert.equal(cardButton("OpenCode Go").type, "button");
+assert.ok(cardButton("OpenCode Go").innerHTML.includes("<svg"), "uses a trash icon");
+assert.equal(cardButton("OpenCode Go").getAttribute("aria-label"), "Delete OpenCode Go");
+
+const keyForm = findAll(cardNamed("OpenCode Go"), "form")[0];
+assert.ok(keyForm, "the key form is still there");
+assert.equal(findAll(keyForm, ".provider-disconnect").length, 1, "Delete sits right next to Update inside the key form");
+assert.ok(findAll(cardNamed("OpenCode Go"), ".provider-body")[0].contains(cardButton("OpenCode Go")),
+  "the button sits inside the card body, revealed when the card opens");
+
+// Search, then disconnect: the pane refreshes in place and keeps the query.
+const providerSearch = findAll(document.body, ".model-search").find((el) => el.placeholder === "Search providers");
+assert.ok(providerSearch);
+providerSearch.value = "open";
+providerSearch.dispatchEvent({ type: "input" });
+
+const before = rpcCalls.length;
+cardButton("OpenCode Go").click();
+await settle(24);
+
+assert.equal(confirms.length, 1, "one confirmation");
+assert.equal(confirms[0].title, "Disconnect OpenCode Go?");
+assert.equal(confirms[0].danger, true);
+assert.equal(disconnectSawDisabled, true, "the button is disabled while the request is in flight");
+assert.equal(rpcCalls.filter((call) => call.method === "model.disconnect").length, 1);
+assert.ok(rpcCalls.some((call) => call.method === "model.disconnect" && call.params.slug === "opencode-go"));
+assert.ok(rpcCalls.length > before + 1, "the model list reloads after the disconnect");
+assert.deepEqual(toasts.at(-1), ["Disconnected", "success"]);
+
+const refreshedSearch = findAll(document.body, ".model-search").find((el) => el.placeholder === "Search providers");
+assert.ok(refreshedSearch, "the Providers pane is still on screen");
+assert.equal(refreshedSearch.value, "open", "the pane refresh keeps the typed query");
+assert.ok(cardNamed("OpenCode Go"), "the disconnected provider keeps its card");
+assert.equal(cardButton("OpenCode Go"), null, "the refreshed card drops the Disconnect button");
+assert.equal(findAll(cardNamed("OpenCode Go"), ".provider-connected").length, 0, "the card no longer says Connected");
+process.stdout.write("ok");
+"""
+        script = script.replace("@MODEL_JS@", str(DASHBOARD / "model.js"))
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "ok")
+
+
 class SkillNarrationTest(unittest.TestCase):
     """Only the tool that writes a skill claims an update; reading or listing replaces that line, never inherits it."""
 
