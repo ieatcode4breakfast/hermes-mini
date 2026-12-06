@@ -195,3 +195,13 @@ class ComputerFrontendOptInTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ComputerKeepAliveTest(unittest.TestCase):
+    def test_rfb_ws_and_viewer_send_empty_keepalive_frames(self):
+        root = Path(__file__).resolve().parent.parent
+        api_src = (root / "dashboard" / "computer_api.py").read_text(encoding="utf-8")
+        self.assertIn("asyncio.wait_for(reader.read(65536), timeout=25.0)", api_src)
+        self.assertIn('await ws.send_bytes(b"")', api_src)
+        screen_src = (root / "dashboard" / "computer" / "screen.js").read_text(encoding="utf-8")
+        self.assertIn("ws.send(new Uint8Array(0))", screen_src)

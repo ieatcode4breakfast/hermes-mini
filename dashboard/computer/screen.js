@@ -927,8 +927,30 @@ export function createBotScreen(deps) {
       socket = ws;
       let closeCode = 0;
       let closeReason = "";
+      let keepAliveTimer = 0;
+      const stopKeepAlive = () => {
+        if (keepAliveTimer) {
+          clearInterval(keepAliveTimer);
+          keepAliveTimer = 0;
+        }
+      };
+      ws.addEventListener("open", () => {
+        stopKeepAlive();
+        keepAliveTimer = setInterval(() => {
+          if (ws.readyState !== WebSocket.OPEN) {
+            stopKeepAlive();
+            return;
+          }
+          try {
+            ws.send(new Uint8Array(0));
+          } catch {
+            stopKeepAlive();
+          }
+        }, 25_000);
+      });
       // Register before noVNC installs its own onclose, so the close code is known when the disconnect event fires.
       ws.addEventListener("close", (event) => {
+        stopKeepAlive();
         closeCode = event.code;
         closeReason = event.reason || "";
       });

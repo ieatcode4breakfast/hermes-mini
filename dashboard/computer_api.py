@@ -180,7 +180,13 @@ async def computer_rfb_ws(ws: WebSocket):
     async def _rfb_to_ws() -> None:
         try:
             while True:
-                data = await reader.read(65536)
+                try:
+                    data = await asyncio.wait_for(reader.read(65536), timeout=25.0)
+                except asyncio.TimeoutError:
+                    # Keep-alive frame while the screen is static so proxies (e.g. Cloudflare)
+                    # never drop the idle connection; noVNC ignores 0-byte binary frames cleanly.
+                    await ws.send_bytes(b"")
+                    continue
                 if not data:
                     break
                 await ws.send_bytes(data)
