@@ -23,7 +23,7 @@ reasonable window to ship a fix before publishing details.
 
 ## Supported versions
 
-The project is pre-1.0 (`0.4.x`). Fixes go to the latest release only, and the current Hermes tested
+The project is pre-1.0 (`0.5.x`). Fixes go to the latest release only, and the current Hermes tested
 version is named in `README.md`. An older Hermes may lack the plugin hooks or routes this app builds
 on; that is a compatibility problem, not a security one.
 
@@ -47,10 +47,12 @@ own and does not weaken the one Hermes has.
   notifications on. Subscription endpoints must be HTTPS and must belong to a known push service
   (FCM, Mozilla, Apple, Windows); this prevents the route being used to POST to arbitrary hosts.
   Notification payloads are encrypted to the subscription's own keys.
-- **Desktops are authorized by Hermes.** The computer viewer uses Hermes' own display WebSocket
-  (single-use ticket per attach) and control lease. Clipboard reads and writes are refused unless
-  the caller currently holds control (`tools.bot_desktop.lease.human_holds`). Watchers cannot read or
-  set the holder's clipboard.
+- **Remote Computer is gated behind Hermes' session and its own control lease.** The self-contained
+  virtual Chrome viewer streams over the plugin's authenticated WebSocket
+  (`/api/plugins/hermes-mini/computer/ws`) and enforces an explicit control lease. Clipboard reads
+  and image pastes are refused unless the caller currently holds control; watchers cannot read or
+  set the holder's clipboard. Nothing is installed or started automatically until the user
+  explicitly opts in.
 - **Uploads are validated by content, not by filename.** Profile pictures are accepted only if their
   bytes decode as PNG/JPEG/WebP within size and dimension limits. The stored filename is generated
   server-side, from a fixed alphabet, inside the assets directory. SVG and other active formats are

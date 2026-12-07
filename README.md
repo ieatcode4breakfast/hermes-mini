@@ -3,9 +3,9 @@
 A mobile-first chat app for your own [Hermes](https://hermes-agent.nousresearch.com/) agent.
 
 Hermes Mini is a single Hermes plugin that serves a fast, installable web app for talking to your
-agent from a phone, tablet or desktop: multiple chats, an inbox, to-dos, live progress lines,
-steering, optional push notifications, dictation, and an optional bundled view of your agent's
-desktop.
+agent from a phone, tablet or desktop: multiple chats, an inbox, to-dos, model favorites, live
+progress lines, steering, optional push notifications, dictation, and an optional self-contained
+Remote Computer browser view.
 
 - **Product name**: Hermes Mini (the install name and the app's own label; the browser tab shows the
   agent's name).
@@ -64,10 +64,10 @@ not stored. Quoted examples and code are preserved. Other Hermes interfaces are 
 
 | | |
 |---|---|
-| Hermes Agent | **v0.23.0** tested (commit `2bd378ed1b8d`). The plugin uses documented plugin, dashboard and state APIs. |
-| Python | Whatever Hermes runs (Hermes v0.23.0 ships Python 3.14 here; 3.11+ is expected to work). |
+| Hermes Agent | **v0.23.0–v0.23.6** tested (both standalone dashboard and unified gateway Webapp modes). The plugin uses documented plugin, dashboard and state APIs. |
+| Python | Whatever Hermes runs (Hermes v0.23.x ships Python 3.14 here; 3.11+ is expected to work). |
 | Browser | A current Chrome, Safari, Firefox or Edge. The app is a plain ES-module page with no build step. Fully tested on Android (Chrome, installed to the home screen) and in Chrome on desktop; **not yet tested on iPhone or iPad** (see [Verified, and not](#verified-and-not)). |
-| Optional | `cryptography` + `httpx` for push; `Pillow` for image dimension checks; a Hermes-configured speech-to-text provider for dictation; Hermes' Bot Desktop for the computer view. |
+| Optional | `cryptography` + `httpx` for push; `Pillow` for image dimension checks; a Hermes-configured speech-to-text provider for dictation; Linux with a local terminal backend plus opt-in TigerVNC, `xclip`, and Chrome/Chromium for Remote Computer. |
 
 Nothing in this list is installed by the plugin. Optional pieces degrade to a hidden control, never
 a broken app.
@@ -92,7 +92,7 @@ because restarting the gateway ends its reply. Then open the address, sign in wi
 Hermes login, and use your browser's "Install app" / "Add to Home Screen".
 
 Installing by name uses the Hermes plugin catalog, which pins a reviewed release (currently
-v0.4.0). To get the newest commit on `main` before the catalog catches up, install from GitHub
+v0.4.6). To get the newest commit on `main` before the catalog catches up, install from GitHub
 instead:
 
 ```bash
@@ -146,8 +146,9 @@ code; your settings, picture and app data are left in place (see
 
 ## Open the app
 
-Hermes serves dashboard plugins from the dashboard process. Start it (this is the ordinary Hermes
-dashboard, not something Hermes Mini adds):
+Hermes serves dashboard plugins from either the unified gateway Webapp (Hermes v0.23.5+ with
+`webapp.enabled: true`) or the standalone dashboard process (this is the ordinary Hermes dashboard,
+not something Hermes Mini adds):
 
 ```bash
 hermes dashboard
@@ -206,6 +207,8 @@ there is no reply to show.
   CLI, Slack, etc.) on compact single-line rows with platform and age pills (hidden automatically when
   there are none). Any chat's `⋮` menu, including the main chat's, offers **Mark unread** / **Mark read**.
   Sending the first message in a New chat promotes it to the main chat when no saved main chat exists yet.
+  On mobile, the chats sidebar supports smooth swipe-left-to-close gestures that lock cleanly once a
+  horizontal drag starts and yield to vertical scrolling.
 - **Inbox**: every agent message across the app's chats, newest first, with unread tracking. It opens
   from the agent's picture or name, with the unread count on the picture; on a phone it opens as a
   full page. A swipe on a phone or an envelope button on hover marks a message read or
@@ -242,23 +245,26 @@ there is no reply to show.
   text. Skills go with a new message, not a steer: while a reply runs, a draft with a skill pill
   shows Stop instead of Send.
 - **Tools tray**: the hammer-and-screwdriver button folds the Edit profile, Computer, Bookmarks and To-do buttons away under
-  it and brings them back; folded is the default, remembered per device. On a computer, while
-  the computer view is open, its button stays out under Tools even when the tray is folded.
+  it and brings them back; folded is the default, remembered per device. When folded, the Computer
+  button stays hidden inside the tray, and opening the Computer page auto-hides the Tools popup
+  (with a dedicated Back button on the Computer page).
 - **Model and provider picker**: a two-row message card keeps the `+` button, input field, dictation, and Send on
   the top row, and places a transparent control bar underneath inside the card. Aligned at the bottom right sits
   the model picker showing the chat's model and reasoning level. Friendly names are used throughout — the
   button, sheet, and picker read "DeepSeek v4.1 Flash" instead of the raw model id.
   The sheet header places the active provider and model on their own row beneath **Model**, while the current
-  reasoning level sits directly beside the five-bar reasoning meter and updates live as you tap or drag. It lists
-  providers Hermes recognizes as explicitly configured and their models (search, prices where Hermes has them), along
-  with fast mode where the model supports it; a pick switches the current chat
-  and updates the default for future new chats without changing other existing chats, and new chats show the
-  default reasoning level immediately before sending. Model, provider, dictation, and drawer errors appear as
-  compact toasts with **Details** and stay until dismissed with **×**.
+  reasoning level sits directly beside the five-bar reasoning meter and updates live as you tap or drag. Every
+  model row includes a star button to save server-synced **Model Favorites** across devices; when available
+  favorites exist, a collapsible **Favorites** section appears at the top of the Model window (hiding
+  automatically when empty, searching, or when a favorited provider/model is disconnected). The picker
+  automatically refreshes configured providers in the background on open, lists models with search and prices
+  (plus fast mode where supported), and provides direct delete icons for removing connected providers. A pick
+  switches the current chat and updates the default for future new chats without changing other existing chats,
+  and new chats show the default reasoning level immediately before sending. Model, provider, dictation, and
+  drawer errors appear as compact toasts with **Details** and stay until dismissed with **×**.
   Before switching, the picker explains unusually high model prices, the cost of rereading a long chat, or the
-  limits of Hermes 3 or 4 chat models when relevant. **Providers +** can add or update a provider’s
-  API key when Hermes identifies it as an API-key provider, including replacement after connection. Other providers
-  show setup instructions for Hermes. A new chat waits for model confirmation before sending its first message. Dictation errors appear in dismissible toasts too. On the bottom
+  limits of Hermes 3 or 4 chat models when relevant. **Providers +** can add, update, or remove a provider’s
+  API key when Hermes identifies it as an API-key provider. Other providers show setup instructions for Hermes. A new chat waits for model confirmation before sending its first message. Dictation errors appear in dismissible toasts too. On the bottom
   left of that same bar sits the **Approval mode** button showing neutral **`Approvals`** text followed by a
   status shield icon (turning the icon red without any resting background fill when **Off**): tapping it opens a
   bottom sheet for Hermes's live profile approval mode (**Manual**, **Smart**, **Off**) with plain-English
@@ -303,10 +309,11 @@ there is no reply to show.
   per-chat mute. A notification stays until it is tapped or swiped away.
 - **Scheduled job results**: Hermes cron output can be posted into the main chat or a chosen side
   chat, with a push.
-- **Remote Computer** (optional): a phone-friendly live view of your agent's desktop, with take-over,
-  hand-back, a trackpad and clipboard, gated by Hermes' own display tickets and control lease. While
-  the agent is actively using desktop or browser tools, a compact borderless watch-only preview also
-  appears inline inside the active activity card—tap it to open the full viewer.
+- **Remote Computer** (optional): a phone-friendly live view of a self-contained, opt-in virtual
+  Chrome browser on Linux, with take-over, hand-back, a trackpad, clipboard, Back button, 25-second
+  keepalive, and 30-minute idle sleep. While the agent is actively using desktop or browser tools,
+  a compact borderless watch-only preview also appears inline inside the active activity card—tap it
+  to open the full viewer.
 
 ## Optional features and how they degrade
 
@@ -314,7 +321,7 @@ there is no reply to show.
 |---|---|---|
 | Dictation | An STT provider configured in Hermes; a browser that can record. | The microphone is hidden when STT is disabled; recordings post to Hermes' `/api/audio/transcribe` route, which returns a clear message if no provider is configured. |
 | Notifications | `cryptography` and `httpx` importable by Hermes, a browser with Push, and your click on the bell. | The bell is hidden. Chat is unaffected. |
-| Computer | Hermes' Bot Desktop supported and installed on this host (`tools.bot_desktop`). | The computer button is hidden. Chat and to-dos still work. |
+| Computer | Linux with a local terminal backend; opt-in TigerVNC, `xclip`, and Chrome/Chromium (installed on request via Main Chat). | Hidden on non-Linux or remote terminal backends; on Linux before setup it opens an opt-in setup card. Chat and to-dos still work. |
 | Live narration | A Hermes auxiliary model (Hermes' `title_generation` inheritance). | The narration line is simply absent. |
 
 A failed capability probe makes the app keep the control visible rather than hide something that
@@ -334,11 +341,14 @@ plugin surfaces; this is the full list of what it reads, writes, runs and sends.
 
 **Hooks (app chats only; other chats, Discord, the CLI and cron runs are left alone; subagents of app chats inherit the turn rule and self-edit guard, while push notifications skip them)**
 - `pre_llm_call`: adds a short turn rule to app chats (acknowledge the newest message before the first
-  tool call) and the default delivery target for scheduled jobs created there.
+  tool call), the default delivery target for scheduled jobs created there, and Remote Computer browser
+  helper instructions when the optional virtual browser is installed.
 - `post_llm_call`, `pre_approval_request`, `on_human_input_request`: queue a push notification for a
   finished reply, an approval waiting for you, or a question the agent asks — only when you have turned
   notifications on.
 - `pre_tool_call`: blocks an app chat from editing the plugin's own files (a self-edit guard).
+- `transform_tool_result`: adds a once-per-turn foreground-tab reminder when an app chat uses desktop or
+  browser tools while Remote Computer is running.
 
 **Reads**
 - Hermes' chat history and session list (through Hermes' storage interface `persistence_assembly`, with
@@ -362,8 +372,9 @@ plugin surfaces; this is the full list of what it reads, writes, runs and sends.
 - `ffmpeg` (from PATH or Hermes' tools folder) to read the length and waveform of an audio attachment.
 - The **Restart** button runs `hermes gateway restart -y --detach` and then restarts the dashboard, as the same user,
   only when you press it (at most once a minute).
-- With the optional computer view: a short Python helper (Tk) to copy text out of the desktop, and `xclip`
-  to paste a picture into it.
+- With the optional Remote Computer (only after opt-in setup): TigerVNC (`Xvnc`), Google Chrome or
+  Chromium, `xclip` for clipboard sync, and the bundled `browser_cli.mjs` helper when the agent drives
+  the browser.
 
 **Model calls**
 - The live narration line is written by Hermes' auxiliary model (the same slot Hermes uses for chat
@@ -385,7 +396,7 @@ home of the profile serving the request, resolved with Hermes' own helper at req
 |---|---|
 | `$HERMES_HOME/hermes-mini/config.yaml` | Optional public URL and push contact, plus legacy/optional app-local identity fields (the current Edit profile saves name and picture in Hermes' own profile). |
 | `$HERMES_HOME/hermes-mini/assets/` | Legacy/optional app-uploaded picture (the current Edit profile saves to Hermes' own profile assets). |
-| `$HERMES_HOME/data/hermes-mini/` | App state: to-dos, pin order, seen/unread markers, inbox read state, bookmarks, activity trees (`activity.json`), gateway restart events, the app-chat registry and recorded main-chat id, push key, subscriptions and muted chats. |
+| `$HERMES_HOME/data/hermes-mini/` | App state: to-dos, pin order, seen/unread markers, inbox read state, bookmarks, model favorites (`model-favorites.json`), activity trees (`activity.json`), gateway restart events, the app-chat registry and recorded main-chat id, push key, subscriptions and muted chats. |
 
 `config.yaml` is written atomically with mode `0600`, and unknown keys are dropped. App settings and
 state are strictly per profile and never cross profiles: a second Hermes profile gets its own settings
@@ -457,14 +468,18 @@ use the chat's id.
 The viewer is built into this plugin (`dashboard/computer/`), including its noVNC runtime under
 `dashboard/computer/vendor/novnc/`. It loads only when you first tap the Remote Computer button
 (or when the inline watch-only preview mounts during a computer or browser tool turn); the app
-shell and its service worker install without it. The viewer uses Hermes' own `/api/display/ws`
-(display tickets and control leases) and the plugin's `/api/plugins/hermes-mini/computer/clipboard`
-routes, which are limited to the person currently holding control. While the desktop is running and
-an app chat uses desktop or browser tools, a once-per-turn hook reminds the agent to keep its active
-browser tab focused in the foreground.
+shell and its service worker install without it. The viewer streams over the plugin's own
+authenticated WebSocket (`/api/plugins/hermes-mini/computer/ws`) with a 25-second keepalive, and
+its `/api/plugins/hermes-mini/computer/clipboard` routes are limited to the person currently holding
+the control lease. While the browser is running and an app chat uses desktop or browser tools, a
+once-per-turn hook reminds the agent to keep its active browser tab focused in the foreground.
 
-Hermes Mini does not install desktop packages or run a desktop in the background. If Bot Desktop is
-not set up, the button is hidden; when it is, **Start Screen** asks Hermes to start one.
+Hermes Mini never installs packages silently or runs a browser in the background on its own. On
+non-Linux hosts or remote/sandboxed terminal backends, the Remote Computer button hides
+automatically. On Linux with a local terminal backend, opening Remote Computer before setup shows
+a simple opt-in card that redirects to Main Chat so your agent can install TigerVNC, `xclip`, and
+Chrome/Chromium with your approval. Once installed, opening Remote Computer auto-starts the virtual
+browser and automatically puts it to sleep after 30 minutes of inactivity.
 
 ## Troubleshooting
 
@@ -478,7 +493,7 @@ not set up, the button is hidden; when it is, **Start Screen** asks Hermes to st
   Hermes (see the Hermes docs), then reload.
 - **No bell.** `cryptography`/`httpx` are missing from Hermes' environment, or the browser does not
   support Push.
-- **No computer button.** Bot Desktop is unsupported or not installed on this host.
+- **No computer button.** Remote Computer requires Linux with a local terminal backend; it hides automatically on non-Linux hosts or remote/sandboxed terminal backends.
 - **The name is `Hermes`.** No name, display name or named profile exists yet. Open Tools → Edit profile
   to set one, or set it in Hermes.
 
@@ -500,7 +515,7 @@ in the app); there is no vibration on swipes; dictation records in a different a
 whose transcription is untested; and Ogg/Opus audio falls back to the download card if Safari cannot
 play it. Reports from iPhone users are welcome.
 
-Not verified here, and worth trying yourself: a real desktop session through Bot Desktop, a real push
+Not verified here, and worth trying yourself: a live Remote Computer session on your specific Linux distro, a real push
 delivery to a device, a real speech-to-text transcription, a live scheduled-job delivery, and the
 app's appearance in a specific browser. Those require services and credentials this project does not
 ship. See

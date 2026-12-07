@@ -6,13 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-07
+
+### Added
+
+- **Model Favorites** (`dashboard/model.js`, `dashboard/plugin_api.py`, `dashboard/style.css`, `tests/test_model_favorites.py`): server-side synced favorites (`GET`/`PUT /api/plugins/hermes-mini/model-favorites`, stored in `data/hermes-mini/model-favorites.json` as provider-and-model pairs) so favorites sync across phone and computer. Every model row includes a star button inside the row highlight pill (always visible on touch; unstarred fades in on hover/focus on desktop, filled stars always visible) with immediate UI updates without switching models or closing the sheet, serialized saves, confirmed-state rollback on failure, and stale-load protection. A collapsible **Favorites** section appears expanded by default at the top of the Model window when available favorites exist and hides automatically when empty, searching, or when a favorited provider/model is disconnected or unavailable.
+- **Automated Remote Computer route tests** (`tests/test_computer.py`): verifies all mounted Remote Computer REST and WebSocket endpoints through FastAPI `TestClient`.
+
 ### Changed
 
-- Pivoted **Remote Computer** to a self-contained, opt-in virtual Chrome browser (`computer_runtime.py`, `browser_cli.mjs`, `dashboard/computer_api.py`, `dashboard/computer/screen.js`, `dashboard/computer/markup.js`, `dashboard/computer/inline-stream.js`, `dashboard/app.js`, `dashboard/activity.js`, `__init__.py`, `dashboard/plugin_api.py`): removes all private `tools.bot_desktop` imports, shows a simple opt-in setup card on Linux that redirects to Main Chat to have the agent install TigerVNC + `xclip` + official Google Chrome (or native Chromium fallback), auto-starts the browser once installed, auto-sleeps after 30 min idle, and injects browser CLI instructions only when installed.
+- **Self-contained, opt-in Remote Computer** (`computer_runtime.py`, `browser_cli.mjs`, `dashboard/computer_api.py`, `dashboard/computer/screen.js`, `dashboard/computer/markup.js`, `dashboard/computer/screen.css`, `dashboard/computer/inline-stream.js`, `dashboard/app.js`, `dashboard/activity.js`, `__init__.py`, `dashboard/plugin_api.py`):
+  - Removed all private `tools.bot_desktop` imports and replaced Bot Desktop dependency with a self-contained virtual Chrome browser on Linux.
+  - Shows a simple opt-in setup card on Linux (local terminal backend) that redirects to Main Chat to have the agent install TigerVNC + `xclip` + official Google Chrome (or Chromium fallback), auto-starts Chrome on open once installed, auto-sleeps after 30 minutes idle, and injects `browser_cli.mjs` instructions only when installed.
+  - Added a dedicated Back button on the Computer page, auto-hiding Tools popup when entering Computer view, and hid the Computer button when the Tools tray is folded.
+- **Model & Providers picker polish** (`dashboard/model.js`, `dashboard/style.css`): added direct trash/delete icons for removing connected providers (in both **Providers +** and the main model picker), switched to automatic live background refresh on open (preserving expanded provider groups and removing the manual Refresh button), added crisp SVG Back/Close header icons, slimmer baseline-aligned reasoning meter bars, and a slim floating scrollbar.
+- **Lighter composer labels** (`dashboard/style.css`) and updated documentation, security policy, issue templates, and CI syntax checks for `0.5.0`.
 
 ### Fixed
 
-- Hid internal background-process alerts/heartbeats, background subagent completion notices, MCP server reload notices, compaction task-list reminders, and raw context-compaction markers from both chat history and Search while preserving `/skill` invocations (`dashboard/app.js`, `dashboard/plugin_api.py`, `dashboard/sw.js`).
+- **Mobile sidebar swipe-to-close** (`dashboard/drawer.js`): fixed twitchy swipe-left gestures starting inside the mobile sidebar—swipes now lock cleanly once a leftward drag begins, tolerate natural diagonal thumb arcs, measure release velocity for quick flicks, yield cleanly when vertical list scrolling starts first, pause background list redraws mid-drag so the sidebar never freezes halfway open, stay out of the way during Sort mode or open menus, and reset tap protection immediately after release.
+- **Environment-aware Remote Computer visibility** (`computer_runtime.py`, `dashboard/plugin_api.py`, `__init__.py`, `dashboard/app.js`): unified local terminal backend and Linux detection so the Remote Computer icon hides cleanly on non-Linux hosts and remote terminal backends, and moved the capabilities listener outside the Web Push gate so hiding works in all browsers.
+- **Remote Computer idle stability** (`dashboard/computer/screen.js`, `dashboard/computer_api.py`): added a 25-second bidirectional WebSocket keepalive to prevent idle reconnect flicker.
+- **Unified-gateway side-chat scoping & live narrator** (`__init__.py`, `dashboard/activity.js`, `dashboard/app.js`): recognized `"local"` and `"webapp"` as app chat sources so unified-gateway side chats receive app instructions and notifications, while keeping the auxiliary-model live narrator (`hermes_mini_narration` + `/narrate`) intact.
+- **Cleaner chat history and Search** (`dashboard/app.js`, `dashboard/plugin_api.py`, `dashboard/sw.js`): hid internal background-process alerts/heartbeats, background subagent completion notices, MCP server reload notices, compaction task-list reminders, and raw context-compaction markers from both chat history and Search while preserving `/skill` invocations.
 
 ## [0.4.7] — 2026-12-06
 

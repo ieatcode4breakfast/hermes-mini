@@ -45,7 +45,7 @@ body:
         - label: Push notifications
         - label: Dictation (a Hermes speech-to-text provider)
         - label: Narration
-        - label: Computer view (Hermes' Bot Desktop)
+        - label: Remote Computer (virtual Chrome browser)
   - type: textarea
     id: expected
     attributes:

@@ -27,7 +27,7 @@ jobs:
 
       - name: Byte-compile the plugin
         run: |
-          python -m compileall -q __init__.py mini_core.py session_store.py message_policy.py push_store.py app_chats.py bridge.py \
+          python -m compileall -q __init__.py mini_core.py session_store.py message_policy.py push_store.py app_chats.py bridge.py computer_runtime.py \
             dashboard/plugin_api.py dashboard/computer_api.py
 
       - name: Byte-compile the tests
@@ -59,6 +59,7 @@ jobs:
           set -e
           find dashboard -name '*.js' -not -path '*/vendor/*' -print0 \
             | xargs -0 -n1 node --check
+          node --check browser_cli.mjs
       - name: Service worker and manifest presence
         run: |
           set -e
