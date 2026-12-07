@@ -6,9 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-08
+
 ### Fixed
 
-- Photo messages use the caption saved by Hermes to restore thumbnails and keep model context out of the chat bubble. Live sync uses each photo send's identity, so equal or empty captions can belong to separate messages.
+- **Saved photo restoration and live sync** (`dashboard/app.js`, `dashboard/sw.js`, `tests/test_frontend.py`, `tests/test_internal_rows.py`): photo messages use the caption saved by Hermes to restore thumbnails and keep model context out of the chat bubble, showing a fallback notice if a captionless photo can no longer load. Live sync and row resolution use each photo send's identity (`submission_id` or uploaded paths), so equal or empty captions stay separate across sends and devices.
+- **Composer file-attachment pill** (`dashboard/app.js`, `dashboard/style.css`, `dashboard/sw.js`, `tests/test_frontend.py`): non-photo attachments in the composer tray reuse the same rounded file pill with document icon and single-line filename as sent messages, with an inline remove button on the right instead of a cramped square thumbnail with an overlapping `×`.
 
 ## [0.5.0] — 2026-12-07
 
