@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Photo messages use the caption saved by Hermes to restore thumbnails and keep model context out of the chat bubble. Live sync uses each photo send's identity, so equal or empty captions can belong to separate messages.
+
 ## [0.5.0] — 2026-12-07
 
 ### Added

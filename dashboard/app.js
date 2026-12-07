@@ -653,16 +653,46 @@ function skillPill(name) {
 // Gateway shutdown/restart notices delivered as job results before bridge.py dropped them.
 const LIFECYCLE_NOTICE = /^\W{0,4}(?:Hermes is (?:shutting down|restarting)\b|Restarting gateway\b)/; // bridge.py _LIFECYCLE_NOTICE
 
-function modelOnly(message) {
+function displayMetadata(message) {
   let meta = message.display_metadata;
   if (typeof meta === "string") {
     try {
       meta = JSON.parse(meta);
     } catch {
-      return false;
+      return null;
     }
   }
-  return Boolean(meta && typeof meta === "object" && meta.model_only === true);
+  return meta && typeof meta === "object" ? meta : null;
+}
+
+const NATIVE_PHOTO_END = /(?:^|\n\n)((?:\[Image attached(?: at)?: [^\n]+\](?:\n|$))+)((?:\[screenshot\](?:\n|$))*)$/;
+const SCREENSHOT_LINES = /^(?:\n\[screenshot\](?=\n|$))*/;
+const countScreenshots = (text) => text.split("[screenshot]").length - 1;
+
+function nativePhoto(text, allowMissingPlaceholders = false) {
+  const match = NATIVE_PHOTO_END.exec(text);
+  if (!match) return null;
+  const images = [...match[1].matchAll(/^\[Image attached(?: at)?: (.+)\]$/gm)].map((item) => item[1]);
+  const placeholders = countScreenshots(match[2]);
+  if (placeholders !== images.length && !(allowMissingPlaceholders && placeholders === 0)) return null;
+  const caption = text.slice(0, match.index).trim();
+  return { text: caption === "What do you see in this image?" ? "" : caption, images, placeholders };
+}
+
+function savedNativePhoto(message, raw, metadata) {
+  const typed = typeof metadata?.typed_ask === "string" ? metadata.typed_ask.trim() : "";
+  if (!typed || !raw.startsWith(typed) || parseAbsorbedUids(message.absorbed_message_uids).length) return null;
+  const photo = nativePhoto(typed, true);
+  if (!photo) return null;
+  // Hermes records the original ask before appending model context. Require the saved row to
+  // corroborate the photo so a quoted reference or a stale ask cannot replace ordinary text.
+  const parts = Array.isArray(message.content) ? message.content : [];
+  const imageCount = parts.filter((part) => part?.type === "image_url" || part?.type === "image").length;
+  if (imageCount === photo.images.length) return photo;
+  const tail = raw.slice(typed.length);
+  if (tail && !tail.startsWith("\n")) return null;
+  const placeholders = photo.placeholders + countScreenshots(SCREENSHOT_LINES.exec(tail)[0]);
+  return placeholders === photo.images.length ? photo : null;
 }
 
 // gateway/response_filters.py LIVE_GATEWAY_SILENT_MARKERS: a whole reply meaning "chose not to answer". Never shown
@@ -769,7 +799,8 @@ function chatEntries(messages, { notices = false } = {}) {
     }
     if (message.role !== "user" && message.role !== "assistant") continue;
     const kind = message.display_kind || "";
-    if (kind === "model_switch" || modelOnly(message)) continue;
+    const metadata = displayMetadata(message);
+    if (kind === "model_switch" || metadata?.model_only === true) continue;
     if (kind === "hidden") {
       // Fallback if a merged [System:…]\n\n<user message> row arrived without unfolded originals.
       const trimmed = message.role === "user" ? messageText(message).trimStart() : "";
@@ -802,25 +833,19 @@ function chatEntries(messages, { notices = false } = {}) {
       raw = raw.trimStart().replace(LEADING_SYSTEM_NOTICE, "").trimStart();
       if (!raw || INTERNAL_USER_NOTICE.test(raw) || INTERNAL_USER_NOTICE.test(cleanUserSource)) continue;
     }
-    const images = [];
+    // Extract native photos before the skill display flattens the text and loses the attachment boundaries.
+    const photo = message.role === "user" && raw.includes("[Image attached")
+      ? savedNativePhoto(message, raw, metadata) || nativePhoto(raw.replace(ATTACHED_CONTEXT_TAIL, "")
+        .replace(CONTEXT_WARNINGS_TAIL, "").replace(DISCORD_TRIGGERING_NOTE, "$1").trim())
+      : null;
+    const images = photo ? photo.images : [];
     const files = [];
     // A message sent with skills is stored as the expanded skill text (Hermes describe_skill_invocation): only the
     // skills and the person's own words are shown.
-    const skill = message.role === "user" ? describeSkillInvocation(cleanUserSource) : null;
-    let text = message.role === "assistant" ? displayText(raw) : skill ? skill.text : raw;
+    const skill = message.role === "user" ? describeSkillInvocation(photo ? photo.text : cleanUserSource) : null;
+    let text = message.role === "assistant" ? displayText(raw) : skill ? skill.text : photo ? photo.text : raw;
     if (message.role === "user") {
       text = text.replace(ATTACHED_CONTEXT_TAIL, "").replace(CONTEXT_WARNINGS_TAIL, "").replace(DISCORD_TRIGGERING_NOTE, "$1");
-      // Canonical Hermes v0.23.5+ persists native image attachments as trailing "[Image attached at: <path>]\n[screenshot]" blocks.
-      const canonicalImgs = /\n\n((?:\[Image attached(?: at)?: [^\n]+\]\n)+)((?:\[screenshot\](?:\n|$))+)$/.exec(text);
-      if (canonicalImgs) {
-        const paths = [...canonicalImgs[1].matchAll(/^\[Image attached(?: at)?: (.+)\]$/gm)].map((m) => m[1]);
-        const placeholders = canonicalImgs[2].split("[screenshot]").length - 1;
-        if (paths.length && paths.length === placeholders) {
-          images.push(...paths);
-          text = text.slice(0, canonicalImgs.index);
-          if (text.trim() === "What do you see in this image?") text = "";
-        }
-      }
       // The server appends an internal @image: reference to a prompt that carried an image (rendered as a thumbnail) and
       // an @file: reference for an attached file (rendered as a chip). Pull them out, then treat the rest as the text.
       for (const m of text.matchAll(/@image:(\S+)/g)) images.push(m[1]);
@@ -866,11 +891,12 @@ function chatEntries(messages, { notices = false } = {}) {
 }
 
 // A stored user message that carried an image or a file. Edit resends text only, so it is not offered for these.
-function carriesAttachments(message) {
+function carriesAttachments({ message, images, files, skill }) {
+  if (images.length || files.length || skill) return true;
   const content = message.content;
   if (Array.isArray(content) && content.some((part) => part && typeof part === "object" && part.type !== "text")) return true;
   // A skill message too: Edit would resend its words without the skills.
-  return /@(image|file):|\[Schedule: [^\]\n]+ · job /.test(messageText(message)) || Boolean(describeSkillInvocation(messageText(message)));
+  return /\[Schedule: [^\]\n]+ · job /.test(messageText(message)) || Boolean(describeSkillInvocation(messageText(message)));
 }
 
 // Text equality for matching a message against the server's copy: whitespace runs count as one space.
@@ -2122,7 +2148,7 @@ function renderHistoryEntries(messages, { isOldestPage = false } = {}) {
       rowId,
       aliasRowIds: Array.isArray(message._aliasRowIds) && message._aliasRowIds.length ? message._aliasRowIds : null,
       ts,
-      attached: carriesAttachments(message),
+      attached: carriesAttachments(entry),
       images,
       files,
       skill,
@@ -2743,12 +2769,14 @@ function addUserBubble(text, attachments, animateIn = false, meta = {}) {
   const sources = [];
   for (const item of attachments) if (item.url) sources.push({ url: item.url, alt: item.file ? item.file.name : "" });
   for (const path of meta.images || []) sources.push({ path });
-  const media = renderMedia(sources);
-  if (media) row.append(media);
   // Attached files (not pictures) as chips above the bubble: the name from a send, the stored path from history.
   const names = [];
   for (const item of attachments) if (item.kind !== "image" && item.file) names.push(item.file.name);
   for (const path of meta.files || []) names.push(String(path).split("/").pop() || String(path));
+  // A captionless row still needs something visible if its saved photo can no longer be loaded.
+  const onMissingMedia = !text && !names.length ? () => row.prepend(el("div", "bubble", "Photo unavailable")) : null;
+  const media = renderMedia(sources, onMissingMedia);
+  if (media) row.append(media);
   if (names.length) {
     const chips = el("div", "file-chips");
     for (const name of names) {
@@ -2813,6 +2841,7 @@ function addUserBubble(text, attachments, animateIn = false, meta = {}) {
     row.append(bubble);
   }
   row.hermesMiniMsg = messageRecord("user", text, meta, attachments.length > 0 || (meta.images || []).length > 0);
+  row.hermesMiniMsg.hasPhotos = sources.length > 0;
   addMessageActions(row);
   const fly = animateIn && state.viewedEmpty;
   row.classList.toggle("first-in", fly);
@@ -3476,6 +3505,13 @@ function chatRows() {
   return [...els.log.children].filter((node) => node.hermesMiniMsg);
 }
 
+function samePhotoSend(photo, entry) {
+  if (!photo) return false;
+  if (photo.submissionId) return photo.submissionId === displayMetadata(entry.message)?.submission_id;
+  return photo.paths.length > 0 && photo.paths.length === entry.images.length
+    && photo.paths.every((path, index) => path === entry.images[index]);
+}
+
 // Finds the durable row id of a message that has none yet (one sent or streamed in this session). The latest history is
 // read, and the match is made by role and text: the k-th same-text message on screen must be the k-th same-text row on
 // the server, and the counts must agree. For assistant replies with tool preambles, matches the suffix of the combined
@@ -3486,7 +3522,8 @@ async function resolveRowId(row, attempts = 3, expectedSid = null) {
   const sid = expectedSid || state.storedId;
   if (!sid) throw new Error("this message has no chat yet.");
   const sameInView = row.isConnected
-    ? chatRows().filter((node) => node.hermesMiniMsg.role === meta.role && sameText(node.hermesMiniMsg.text, meta.text))
+    ? chatRows().filter((node) => node.hermesMiniMsg.role === meta.role && !node.hermesMiniMsg.hasPhotos
+      && sameText(node.hermesMiniMsg.text, meta.text))
     : [];
   const index = sameInView.indexOf(row);
 
@@ -3498,10 +3535,15 @@ async function resolveRowId(row, attempts = 3, expectedSid = null) {
       const data = await api(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=500&order=latest&include_compacted=true`);
       const allRoleStored = chatEntries(normalizeHistoryRows(data.messages || [])).filter((entry) => entry.message.role === meta.role);
 
-      // 1. Direct match by sameText
-      const exactMatches = allRoleStored.filter((entry) => sameText(entry.text, meta.text));
-      if (index >= 0 && exactMatches.length === sameInView.length) {
-        const id = Number(exactMatches[index].message.id);
+      // 1. Photos use their submission identity. Other rows match by text and occurrence.
+      const exactMatches = meta.photo
+        ? allRoleStored.filter((entry) => samePhotoSend(meta.photo, entry))
+        : allRoleStored.filter((entry) => !entry.images.length && sameText(entry.text, meta.text));
+      const exactMatch = meta.photo
+        ? (exactMatches.length === 1 ? exactMatches[0] : null)
+        : (index >= 0 && exactMatches.length === sameInView.length ? exactMatches[index] : null);
+      if (exactMatch) {
+        const id = Number(exactMatch.message.id);
         if (Number.isInteger(id) && id > 0) {
           meta.rowId = id;
           return id;
@@ -3538,7 +3580,7 @@ async function resolveRowId(row, attempts = 3, expectedSid = null) {
 // The whole transcript in order, page by page, compacted history included: the rows a branch is counted over.
 // Shows the newest saved message of yours when another device sent it, above the reply that is now streaming. The row
 // is written as the turn starts, so a few short retries cover the race. Nothing is added when the newest saved
-// message is already the last one on screen (same row id, or same text for a row sent here).
+// message is already on screen, including a photo send whose caption is empty or shared with another picture.
 async function showRemoteUserMessage(attempt = 0) {
   const storedId = state.storedId;
   if (!storedId) return;
@@ -3568,9 +3610,12 @@ async function showRemoteUserMessage(attempt = 0) {
     scrollToBottom(true);
     return;
   }
-  const match = latest && [...shownUsers].reverse().find((node) =>
-    (node.hermesMiniMsg.rowId && Number(node.hermesMiniMsg.rowId) === Number(latest.message.id))
-    || (!node.hermesMiniMsg.rowId && sameText(node.hermesMiniMsg.text, latest.text)));
+  const match = latest && (shownUsers.find((node) => Number.isInteger(latest.message.id)
+    && node.hermesMiniMsg.rowId === latest.message.id)
+    || [...shownUsers].reverse().find(({ hermesMiniMsg: meta }) => !meta.rowId && (meta.photo || latest.images.length
+      ? samePhotoSend(meta.photo, latest)
+      : sameText(meta.text, latest.text))));
+  if (match?.hermesMiniMsg.photo && Number.isInteger(latest.message.id)) match.hermesMiniMsg.rowId = latest.message.id;
   if (match && match.hermesMiniSteer) {
     // A message sent as a steer that the server ran as its own turn: move it below the reply it was drawn above.
     match.hermesMiniSteer = false;
@@ -3582,13 +3627,15 @@ async function showRemoteUserMessage(attempt = 0) {
     return;
   }
   if (!latest || match) {
-    if (attempt < 3) setTimeout(() => void showRemoteUserMessage(attempt + 1), 700);
+    if (attempt < 3) setTimeout(() => {
+      if (state.storedId === storedId) void showRemoteUserMessage(attempt + 1);
+    }, 700);
     return;
   }
   const meta = {
     rowId: Number.isInteger(latest.message.id) ? latest.message.id : null,
     ts: Number(latest.message.timestamp) || 0,
-    attached: carriesAttachments(latest.message),
+    attached: carriesAttachments(latest),
     images: latest.images,
     files: latest.files,
     skill: latest.skill,
@@ -4457,7 +4504,7 @@ function audioCard(path, name) {
 // { path } (a server path, fetched through fetchMedia) or { url } (a local blob/data URL, shown at once), plus an
 // optional alt. It returns the .media block: small square thumbnails, a 2-up/3-up grid for several, tap = viewer.
 // A server file that fails to load drops its thumbnail; when every one fails the block removes itself.
-function renderMedia(sources) {
+function renderMedia(sources, onMissingMedia = null) {
   const items = (sources || []).filter((source) => source && (source.path || source.url));
   if (!items.length) return null;
   const wrap = el("div", "media");
@@ -4484,7 +4531,10 @@ function renderMedia(sources) {
     fetchMedia(source.path).then((url) => {
       if (!url) {
         img.remove();
-        if (!wrap.children.length) wrap.remove();
+        if (!wrap.children.length) {
+          wrap.remove();
+          onMissingMedia?.();
+        }
         layout();
         return;
       }
@@ -7321,6 +7371,8 @@ async function send() {
   clearComposer();
   addUserBubble(skillInfo ? skillLabel(skillInfo) : text, attachments, true, skillInfo ? { skill: skillInfo, attached: true } : {});
   const userRow = els.log.lastElementChild; // the optimistic bubble, removed if the send fails
+  const photo = attachments.some((item) => item.kind === "image") ? { paths: [], submissionId: null } : null;
+  if (photo) userRow.hermesMiniMsg.photo = photo;
   state.streaming = true;
   scheduleTurnPaint(ensureTurn());
   updateComposer();
@@ -7338,8 +7390,9 @@ async function send() {
           content_base64,
           filename: `${stem}.jpg`,
         });
+        const path = uploaded && typeof uploaded.path === "string" ? uploaded.path : "";
+        if (path) photo.paths.push(path);
         if (state.sessionAuthority) {
-          const path = uploaded && typeof uploaded.path === "string" ? uploaded.path : "";
           const mime = uploaded && typeof uploaded.mime === "string" && uploaded.mime ? uploaded.mime : "image/jpeg";
           if (!path) throw new Error("image upload did not return a staged path");
           stagedImages.push({ path, mime });
@@ -7355,17 +7408,20 @@ async function send() {
       }
     }
     const full = [outgoing, ...refs].filter(Boolean).join("\n");
+    const submissionId = state.sessionAuthority ? newSubmissionId() : null;
+    if (photo) photo.submissionId = submissionId;
     state.localStartAt = Date.now(); // the message.start that follows is ours, not another device's
     const submitParams = state.sessionAuthority
       ? {
           session_id: state.liveSid,
-          submission_id: newSubmissionId(),
+          submission_id: submissionId,
           text: full,
           clarify_batch: true,
           ...(stagedImages.length ? { attachments: stagedImages } : {}),
         }
       : { session_id: state.liveSid, text: full };
     const submitRes = await rpc("prompt.submit", submitParams);
+    if (photo && Number.isInteger(submitRes?.user_row_id)) userRow.hermesMiniMsg.rowId = submitRes.user_row_id;
     if (submitRes && Number.isInteger(submitRes.execution_generation) &&
         (state.executionGeneration === null || submitRes.execution_generation >= state.executionGeneration)) {
       state.executionGeneration = submitRes.execution_generation;

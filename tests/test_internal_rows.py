@@ -22,7 +22,7 @@ class InternalRowsTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_model_switch_markers_are_hidden_but_other_chat_rows_stay(self):
         script = (
-            "const expandMerged = (rows) => rows; const modelOnly = () => false;\n"
+            "const expandMerged = (rows) => rows; const displayMetadata = () => null;\n"
             "const NOTICE_KINDS = new Set(), HIDDEN_NOTICE_KINDS = new Set();\n"
             "const messageText = (row) => row.content, failureText = (text) => text;\n"
             'const displayText = (text) => text, isSilenceMarker = () => false;\n'

@@ -288,7 +288,8 @@ there is no reply to show.
   unlocks, and saved logins with masked inputs (Show/Hide), plus one-time codes, all with Skip. A question's answer
   box has its own mic: tap to dictate an answer through the same speech-to-text as the input box, then
   edit or send it.
-- **Attachments**: photos, files and pasted text, with a collapsed view for long pastes. Pictures the
+- **Attachments**: sent photos show as thumbnails with your caption when reopening a chat, and attached
+  files show by filename. Long pastes have a collapsed view. Pictures the
   agent sends with `MEDIA:` show inline; audio plays inline in a voice-note player (play/pause, a
   waveform to tap or drag, download; the waveform needs ffmpeg, on PATH or in Hermes' tools
   directory); other files arrive as cards that download only when tapped. A picture that cannot be

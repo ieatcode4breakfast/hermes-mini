@@ -26,6 +26,159 @@ def js_files() -> list[Path]:
     return [path for path in DASHBOARD.rglob("*.js") if "vendor" not in path.parts]
 
 
+@unittest.skipUnless(shutil.which("node"), "Node is required for the photo chat tests")
+class PhotoChatTest(unittest.TestCase):
+    def run_chat(self, scenario):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        sections = [
+            ("function messageText(", "// A stored user message"),
+            ("function carriesAttachments(", "// ---------- JSON-RPC"),
+            ("function parseAbsorbedUids(", "// Deduplicates archived rows"),
+            ("function editable(", "// Edit and Branch are off"),
+            ("function chatRows(", "async function fetchTranscript("),
+        ]
+        script = [
+            'import assert from "node:assert/strict";',
+            'globalThis.window = { addEventListener() {} };',
+            'globalThis.document = { addEventListener() {} };',
+            f'const {{ describeSkillInvocation, skillLabel }} = await import("{(DASHBOARD / "slash.js").as_uri()}");',
+        ]
+        script.extend(app[app.index(start):app.index(end, app.index(start))] for start, end in sections)
+        script.append(next(line for line in app.splitlines() if line.startswith("const NOTICE_KINDS")))
+        script.append(r"""
+const note = "[TURN RULE] Internal app instructions";
+const memory = "<memory-context>\n# Hindsight Memory\nPrivate recall\n</memory-context>";
+const photoLine = (path) => "[Image attached at: " + path + "]";
+const photoRow = (id, caption, paths, tail = note) => {
+  const typed = [caption, paths.map(photoLine).join("\n")].filter(Boolean).join("\n\n");
+  const content = [typed, ...paths.map(() => "[screenshot]"), tail].filter(Boolean).join("\n");
+  return { id, role: "user", content, display_metadata: JSON.stringify({ typed_ask: typed, submission_id: "send-" + id }) };
+};
+const entry = (row) => chatEntries([row])[0];
+""")
+        script.append(scenario)
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", "\n".join(script)], capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_history_keeps_the_caption_and_attachments(self):
+        self.run_chat(r"""
+const a = "/photos/first.jpg";
+const b = "/photos/second.jpg";
+const recent = photoRow(1, "Please check", [a], "\n" + memory + "\n\n" + note);
+const mixed = photoRow(2, 'Compare this\n@file:"/files/a report.pdf"', [a, b]);
+const captionless = photoRow(3, "What do you see in this image?", [a]);
+const markersOnly = photoRow(4, "", [b]);
+const skillExpanded = '[IMPORTANT: The user has invoked the "review" skill. The full skill content is loaded below.]'
+  + "\n\nSkill content\n\nThe user has provided the following instruction alongside the skill invocation: Check this."
+  + "\n\n[Runtime note: Skill internals.]";
+const skill = photoRow(5, skillExpanded, [a]);
+const simple = ({ text, images, files }) => ({ text, images, files });
+assert.deepEqual(simple(entry(recent)), { text: "Please check", images: [a], files: [] });
+assert.deepEqual(simple(entry(mixed)), { text: "Compare this", images: [a, b], files: ["/files/a report.pdf"] });
+assert.deepEqual(simple(entry(captionless)), { text: "", images: [a], files: [] });
+assert.deepEqual(simple(entry(markersOnly)), { text: "", images: [b], files: [] });
+assert.deepEqual(simple(entry(skill)), { text: "/review Check this.", images: [a], files: [] });
+assert.equal(editable({ role: "user", text: entry(recent).text, attached: carriesAttachments(entry(recent)) }), false);
+
+const cleanOlder = photoRow(6, "An older photo", [a], "");
+delete cleanOlder.display_metadata;
+assert.deepEqual(simple(entry(cleanOlder)), { text: "An older photo", images: [a], files: [] });
+const fileOnly = entry({ role: "user", content: 'Report\n@file:"/files/a report.pdf"' });
+assert.deepEqual(simple(fileOnly), { text: "Report", images: [], files: ["/files/a report.pdf"] });
+assert.equal(carriesAttachments(fileOnly), true);
+const skillOnly = entry({ role: "user", content: skillExpanded });
+assert.deepEqual(simple(skillOnly), { text: "/review Check this.", images: [], files: [] });
+
+const quoted = "Discuss this literal example:\n\n" + photoLine(a) + "\n" + note;
+const ordinary = entry({ role: "user", content: quoted });
+assert.equal(ordinary.text, quoted);
+assert.deepEqual(ordinary.images, []);
+assert.equal(editable({ role: "user", text: ordinary.text, attached: carriesAttachments(ordinary) }), true);
+const metadata = JSON.parse(recent.display_metadata);
+const structuredPhoto = entry({ ...recent, content: [
+  { type: "text", text: metadata.typed_ask },
+  { type: "image_url", image_url: { url: "data:image/jpeg;base64,fixture" } },
+  { type: "text", text: memory + "\n" + note },
+] });
+assert.deepEqual(simple(structuredPhoto), { text: "Please check", images: [a], files: [] });
+const withoutPhotoEvidence = entry({ ...recent, content: metadata.typed_ask + "\n\n" + note });
+assert.deepEqual(withoutPhotoEvidence.images, []);
+assert.ok(withoutPhotoEvidence.text.includes(note));
+const malformed = entry({ ...recent, display_metadata: "{" });
+assert.deepEqual(malformed.images, []);
+assert.equal(malformed.text, recent.content);
+const quotedInCaption = photoRow(7, "Here is a literal tag:\n" + memory, [a]);
+assert.equal(entry(quotedInCaption).text, "Here is a literal tag:\n" + memory);
+const folded = entry({ ...recent, content: recent.content + "\n\nKeep my later message.", absorbed_message_uids: '["another-user-row"]' });
+assert.deepEqual(folded.images, []);
+assert.ok(folded.text.endsWith("Keep my later message."));
+const projected = entry({ ...recent, display_content: "The server's display text" });
+assert.equal(projected.text, "The server's display text");
+""")
+
+    def test_live_sync_matches_photo_sends_by_identity(self):
+        self.run_chat(r"""
+const a = "/photos/first.jpg";
+const b = "/photos/second.jpg";
+const state = { storedId: "chat", turn: null };
+const els = { log: { children: [] } };
+const addUserBubble = (text, local, animate, meta) => {
+  els.log.children.push({ hermesMiniMsg: { ...meta, text, role: "user" } });
+};
+const optimistic = (text, photo) => ({ hermesMiniMsg: { role: "user", text, rowId: null, photo } });
+let messages = [];
+const api = async () => ({ messages });
+const scrollToBottom = () => {};
+const setTimeout = () => {}; // Each call below represents a new history response.
+const normalizeHistoryRows = (rows) => rows;
+const first = photoRow(1, "", [a]);
+const second = photoRow(2, "", [b]);
+const pending = optimistic("", { submissionId: "send-1", paths: [a] });
+els.log.children.push(pending);
+messages = [first];
+await showRemoteUserMessage();
+assert.equal(pending.hermesMiniMsg.rowId, 1);
+assert.equal(els.log.children.length, 1);
+messages = [first, second];
+await showRemoteUserMessage();
+await showRemoteUserMessage();
+assert.deepEqual(els.log.children.map((row) => row.hermesMiniMsg.rowId), [1, 2]);
+
+const pendingAgain = optimistic("Same caption", { submissionId: "send-4", paths: [a] });
+els.log.children.push(pendingAgain);
+messages.push(photoRow(3, "Same caption", [b]));
+await showRemoteUserMessage();
+assert.equal(pendingAgain.hermesMiniMsg.rowId, null);
+assert.equal(els.log.children.at(-1).hermesMiniMsg.rowId, 3);
+messages.push(photoRow(4, "Same caption", [a]));
+await showRemoteUserMessage();
+assert.equal(pendingAgain.hermesMiniMsg.rowId, 4);
+assert.equal(els.log.children.length, 4);
+
+const legacy = photoRow(5, "", [b], "");
+delete legacy.display_metadata;
+const pendingLegacy = optimistic("", { submissionId: null, paths: [b] });
+els.log.children.push(pendingLegacy);
+messages.push(legacy);
+await showRemoteUserMessage();
+assert.equal(pendingLegacy.hermesMiniMsg.rowId, 5);
+assert.equal(els.log.children.length, 5);
+
+const editedCaption = "A shared caption";
+const photoWithCaption = optimistic(editedCaption, { submissionId: "send-6", paths: [a] });
+photoWithCaption.isConnected = true;
+photoWithCaption.hermesMiniMsg.hasPhotos = true;
+const textWithCaption = optimistic(editedCaption);
+textWithCaption.isConnected = true;
+els.log.children.push(photoWithCaption, textWithCaption);
+messages.push(photoRow(6, editedCaption, [a]), { id: 7, role: "user", content: editedCaption });
+assert.equal(await resolveRowId(photoWithCaption, 1), 6);
+assert.equal(await resolveRowId(textWithCaption, 1), 7);
+""")
+
+
 class ModuleGraphTest(unittest.TestCase):
     def test_every_relative_import_resolves(self):
         missing = []
