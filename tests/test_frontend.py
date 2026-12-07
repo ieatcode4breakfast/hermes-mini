@@ -840,6 +840,601 @@ process.stdout.write("ok");
         self.assertEqual(run.stdout, "ok")
 
 
+class ModelFavoritesTest(unittest.TestCase):
+    """Starring a model keeps it in a Favorites section above the providers. The pair is saved on the plugin
+    (model-favorites.json), the star is a sibling of the selectable row (never a nested button), and a favorite whose
+    provider is disconnected or whose model is gone is kept but not drawn."""
+
+    def setUp(self):
+        self.model = (DASHBOARD / "model.js").read_text(encoding="utf-8")
+        self.css = (DASHBOARD / "style.css").read_text(encoding="utf-8")
+        self.api = (DASHBOARD / "plugin_api.py").read_text(encoding="utf-8")
+
+    def test_the_route_lives_in_the_app_data_file(self):
+        self.assertIn('core.data_file("model-favorites.json")', self.api)
+        self.assertIn("MAX_MODEL_FAVORITES = 200", self.api)
+        self.assertIn("_MODEL_FAVORITES_LOCK", self.api)
+        self.assertIn('@router.get("/model-favorites")', self.api)
+        self.assertIn('@router.put("/model-favorites")', self.api)
+        body = self.api[self.api.index("async def put_model_favorites("):]
+        body = body[:body.index("@router.get", 1) if "@router.get" in body[1:] else len(body)]
+        self.assertIn("_atomic_json(_model_favorites_path()", body)
+        self.assertIn("status_code=400", body)
+
+    def test_the_star_is_a_sibling_on_every_model_row(self):
+        render = self.model[self.model.index("function renderList("):self.model.index("async function reload(")]
+        self.assertIn('const wrap = node("div", "model-option-row");', render)
+        self.assertIn("wrap.append(item, starButton(row.slug, model));", render)
+        self.assertNotIn("item.append(starButton", render)  # never a button inside the button
+
+    def test_stars_are_accessible_and_follow_the_saved_list(self):
+        self.assertIn('btn.className = starred ? "model-star on" : "model-star";', self.model)
+        self.assertIn('btn.setAttribute("aria-pressed", starred ? "true" : "false");', self.model)
+        self.assertIn("function isFavorite(provider, model)", self.model)
+        self.assertIn('function starButton(provider, model)', self.model)
+
+    def test_the_optimistic_put_reverts_with_a_toast(self):
+        block = self.model[self.model.index("async function toggleFavorite("):self.model.index("function starButton(")]
+        self.assertIn("flushFavoritesSave()", block)
+        self.assertIn('method: "PUT"', block)
+        self.assertIn("body: JSON.stringify({ items: payload })", block)
+        self.assertIn("favorites = confirmedFavorites;", block)
+        self.assertIn('showPersistentToast("Couldn', block)
+        self.assertIn('if (typeof api !== "function")', block)
+        self.assertIn("if (typeof api !== \"function\") return favorites;", self.model)
+
+    def test_favorites_hide_when_unavailable_or_searching(self):
+        avail = self.model[self.model.index("function availableFavorites()"):self.model.index("async function toggleFavorite(")]
+        for needle in ("row.authenticated === false", "(row.models || []).includes(pair.model)", "row.unavailable_models"):
+            self.assertIn(needle, avail)
+        render = self.model[self.model.index("function renderList("):self.model.index("async function reload(")]
+        self.assertIn("const available = query ? [] : availableFavorites();", render)
+        self.assertIn("if (available.length) list.append(favoritesSection(available));", render)
+        self.assertIn("if (resetExpanded) favoritesOpen = true;", render)
+
+    def test_the_star_is_always_visible_on_touch_and_fades_in_on_mouse(self):
+        self.assertIn(".model-star {", self.css)
+        self.assertIn(
+            ':where(:root[data-input="mouse"]) .model-option-row .model-star:not(.on) { opacity: 0; pointer-events: none; }',
+            self.css,
+        )
+        self.assertIn(':where(:root[data-input="mouse"]) .model-option-row:hover .model-star:not(.on)', self.css)
+        self.assertIn(':where(:root[data-input="mouse"]) .model-option-row:focus-within .model-star:not(.on)', self.css)
+        self.assertIn(".model-star.on svg { fill: currentColor; }", self.css)
+
+    def test_the_cache_moved_one_step(self):
+        sw = (DASHBOARD / "sw.js").read_text(encoding="utf-8")
+        self.assertRegex(sw, r'const CACHE = "hermes-mini-v\d+";')
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_sheet_stars_models_and_draws_the_favorites_section(self):
+        script = r"""
+import assert from "node:assert/strict";
+
+// ---------- a small DOM: elements, classes, listeners and containment ----------
+let bodyEl = null;
+
+function walk(root, visit) {
+  for (const child of root.children || []) {
+    visit(child);
+    walk(child, visit);
+  }
+}
+
+function matches(el, selector) {
+  if (!el) return false;
+  if (selector.startsWith(".")) return Boolean(el.classList && el.classList.contains(selector.slice(1)));
+  return String(el.tagName || "").toLowerCase() === selector.toLowerCase();
+}
+
+function findAll(root, selector) {
+  const found = [];
+  walk(root, (el) => {
+    if (matches(el, selector)) found.push(el);
+  });
+  return found;
+}
+
+function makeEl(tag) {
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: "",
+    type: "",
+    id: "",
+    placeholder: "",
+    title: "",
+    offsetHeight: 0,
+    dataset: {},
+    style: {},
+    parentNode: null,
+    children: [],
+    _attrs: {},
+    get _types() {
+      return [...listeners.keys()];
+    },
+    classList: {
+      add(...names) { names.forEach((name) => classes.add(name)); },
+      remove(...names) { names.forEach((name) => classes.delete(name)); },
+      toggle(name, on) {
+        if (on === undefined) { if (classes.has(name)) classes.delete(name); else classes.add(name); }
+        else if (on) classes.add(name);
+        else classes.delete(name);
+      },
+      contains(name) { return classes.has(name); },
+    },
+    setAttribute(name, value) { el._attrs[name] = String(value); },
+    getAttribute(name) { return name in el._attrs ? el._attrs[name] : null; },
+    hasAttribute(name) { return name in el._attrs; },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        n.parentNode = el;
+        el.children.push(n);
+      }
+    },
+    replaceChildren(...nodes) {
+      for (const child of el.children) child.parentNode = null;
+      el.children = [];
+      el.append(...nodes);
+    },
+    insertAdjacentHTML() {},
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      const at = list.indexOf(fn);
+      if (at >= 0) list.splice(at, 1);
+    },
+    dispatchEvent(event) { for (const fn of [...(listeners.get(event.type) || [])]) fn(event); return true; },
+    click() { return el.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} }); },
+    focus() {},
+    querySelector(selector) { return findAll(el, selector)[0] || null; },
+    querySelectorAll(selector) { return findAll(el, selector); },
+    contains(other) { let n = other; while (n) { if (n === el) return true; n = n.parentNode; } return false; },
+    closest() { return null; },
+  };
+  Object.defineProperty(el, "className", {
+    get() { return [...classes].join(" "); },
+    set(value) { classes.clear(); String(value || "").split(/\s+/).filter(Boolean).forEach((name) => classes.add(name)); },
+  });
+  Object.defineProperty(el, "isConnected", {
+    get() { let n = el; while (n) { if (n === bodyEl) return true; n = n.parentNode; } return false; },
+  });
+  return el;
+}
+
+bodyEl = makeEl("body");
+globalThis.document = {
+  body: bodyEl,
+  activeElement: null,
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (text) => ({ nodeType: 3, textContent: String(text), parentNode: null }),
+  addEventListener() {},
+  removeEventListener() {},
+  querySelector: () => null,
+  getElementById: () => null,
+};
+globalThis.window = { addEventListener() {}, removeEventListener() {} };
+globalThis.history = { state: null, pushState(state) { this.state = state; }, back() {} };
+globalThis.getComputedStyle = () => ({ lineHeight: "20px" });
+
+const { createModelPicker } = await import("file://@MODEL_JS@");
+
+const settle = async (turns = 30) => {
+  for (let i = 0; i < turns; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+let favorites = [
+  { provider: "nous", model: "nous/one" },
+  { provider: "openai", model: "openai/retired" },
+];
+const puts = [];
+const rpcCalls = [];
+let failNextPut = false;
+
+const rows = () => [
+  {
+    slug: "opencode-go", name: "OpenCode Go", authenticated: true, is_current: true,
+    models: ["go/one", "go/two"], pricing: { "go/two": { input: "1.00", output: "2.00" } },
+  },
+  {
+    slug: "nous", name: "Nous Research", authenticated: true, auth_type: "oauth_device_code",
+    models: ["nous/one"], pricing: { "nous/one": { input: "0.50", output: "1.50" } },
+  },
+  { slug: "openai", name: "OpenAI", authenticated: false, auth_type: "api_key", models: ["openai/retired"] },
+];
+
+const api = async (path, init = {}) => {
+  if (path === "/api/plugins/hermes-mini/provider-key-fields") return { providers: {} };
+  assert.equal(path, "/api/plugins/hermes-mini/model-favorites", "the star saves to the plugin's own route");
+  if (init.method === "PUT") {
+    const items = JSON.parse(init.body).items;
+    puts.push(items);
+    if (failNextPut) {
+      failNextPut = false;
+      throw new Error("offline");
+    }
+    favorites = items;
+    return { items: favorites };
+  }
+  return { items: favorites };
+};
+
+const chip = makeEl("button");
+const picker = createModelPicker({
+  rpc: async (method, params) => {
+    rpcCalls.push({ method, params });
+    if (method === "model.options") return { model: "nous/one", provider: "nous", providers: rows() };
+    return {};
+  },
+  api,
+  getSid: () => "sid-1",
+  isDraft: () => false,
+  isBusy: () => false,
+  confirmDialog: async () => true,
+  showToast: () => {},
+  chip,
+});
+
+const list = () => findAll(document.body, ".model-list")[0];
+const favSection = () => findAll(document.body, ".model-favorites")[0] || null;
+const favRows = () => (favSection() ? findAll(favSection(), ".model-option-row") : []);
+const groupNamed = (name) => findAll(document.body, ".model-group")
+  .find((group) => findAll(group, ".model-provider-name")[0]?.textContent === name) || null;
+const rowModel = (row) => findAll(row, ".model-option-name")[0];
+
+picker.setInfo({ model: "nous/one", provider: "nous" });
+chip.click();
+await settle();
+
+// The Favorites section leads the list, expanded on open, with only the available pair in it.
+assert.ok(favSection(), "an available favorite draws the section");
+assert.equal(list().children[0], favSection(), "Favorites sits at the very top of the Model list");
+assert.ok(favSection().classList.contains("open"), "expanded by default");
+const favHeader = findAll(favSection(), ".model-provider")[0];
+assert.equal(favHeader.getAttribute("aria-expanded"), "true");
+assert.equal(findAll(favHeader, ".model-provider-name")[0].textContent, "Favorites");
+assert.equal(favRows().length, 1, "the disconnected provider's favorite is kept but not drawn");
+
+const keptRow = favRows()[0];
+const keptOption = findAll(keptRow, ".model-option")[0];
+const keptName = rowModel(keptOption);
+assert.equal(keptName.textContent, "One", "the friendly name, not the id");
+assert.equal(keptName.title, "nous/one", "the exact id stays in the title");
+assert.equal(findAll(keptOption, ".model-favorite-provider")[0].textContent, "Nous Research");
+assert.equal(findAll(keptOption, ".model-option-price")[0].textContent, "$0.50 / $1.50");
+assert.ok(keptOption.classList.contains("on"), "the selected favorite is highlighted");
+assert.equal(keptOption.getAttribute("aria-current"), "true");
+assert.equal(keptRow.children[1].classList.contains("model-star"), true);
+assert.equal(keptRow.children[1].classList.contains("on"), true);
+assert.equal(keptRow.children[1].getAttribute("aria-pressed"), "true");
+assert.equal(keptRow.children[1].getAttribute("aria-label"), "Remove One from favorites");
+
+// Every model row in a provider list carries a star as a sibling of the selectable button.
+const goGroup = groupNamed("OpenCode Go");
+assert.ok(goGroup, "the provider group is listed");
+const goRows = () => findAll(groupNamed("OpenCode Go"), ".model-option-row");
+assert.equal(goRows().length, 2);
+for (const row of goRows()) {
+  const option = findAll(row, ".model-option")[0];
+  const star = findAll(row, ".model-star")[0];
+  assert.ok(option && star, "a model row is the button plus its star");
+  assert.equal(option.contains(star), false, "the star is never inside the selectable button");
+  assert.equal(star.parentNode, row);
+  assert.equal(star.tagName, "BUTTON");
+  assert.equal(star.type, "button");
+  assert.ok(star.getAttribute("aria-label"));
+  assert.ok(["true", "false"].includes(star.getAttribute("aria-pressed")));
+  assert.ok(star.innerHTML.includes("<svg"), "an inline SVG star");
+}
+const twoStar = () => findAll(goRows()[1], ".model-star")[0];
+assert.equal(twoStar().getAttribute("aria-pressed"), "false");
+assert.equal(twoStar().getAttribute("aria-label"), "Add Two to favorites");
+
+// Tapping a star adds the pair and leaves the active model alone.
+twoStar().click();
+await settle();
+assert.equal(puts.length, 1);
+assert.deepEqual(puts[0], [
+  { provider: "nous", model: "nous/one" },
+  { provider: "openai", model: "openai/retired" },
+  { provider: "opencode-go", model: "go/two" },
+], "an unavailable favorite stays saved while the new pair joins it");
+assert.equal(favRows().length, 2, "the new favorite joins the section");
+assert.equal(rowModel(findAll(favRows()[1], ".model-option")[0]).title, "go/two");
+assert.equal(findAll(favRows()[1], ".model-star")[0].getAttribute("aria-pressed"), "true");
+assert.equal(twoStar().getAttribute("aria-pressed"), "true", "the row's own star stays in sync");
+assert.equal(keptOption.getAttribute("aria-current"), "true", "the active model is untouched");
+
+// Typing in the search box hides the section, so results never repeat a row.
+const search = findAll(document.body, ".model-search")[0];
+search.value = "go";
+search.dispatchEvent({ type: "input" });
+assert.equal(favSection(), null, "search hides the favorites");
+search.value = "";
+search.dispatchEvent({ type: "input" });
+assert.ok(favSection(), "clearing the search brings it back");
+
+// Unstarring from the section removes the row and saves the rest.
+findAll(favRows()[0], ".model-star")[0].click();
+await settle();
+assert.equal(puts.length, 2);
+assert.deepEqual(puts[1], [
+  { provider: "openai", model: "openai/retired" },
+  { provider: "opencode-go", model: "go/two" },
+]);
+assert.equal(favRows().length, 1);
+
+// A failed PUT puts the star back and says so.
+failNextPut = true;
+findAll(favRows()[0], ".model-star")[0].click();
+await settle();
+assert.equal(puts.length, 3);
+assert.equal(favRows().length, 1, "the optimistic removal is reverted");
+assert.equal(findAll(favRows()[0], ".model-star")[0].getAttribute("aria-pressed"), "true");
+const toast = findAll(document.body, ".toast-persistent")[0];
+assert.ok(toast, "a failed save is reported");
+assert.equal(findAll(toast, "div")[0].textContent, "Couldn’t update favorites.");
+
+// Tapping a favorite row switches to that model and provider through the normal switch.
+findAll(favRows()[0], ".model-option")[0].click();
+await settle();
+const switchCall = rpcCalls.find((call) => call.method === "config.set");
+assert.ok(switchCall, "the row goes through pickModel");
+assert.equal(switchCall.params.value, "go/two --provider opencode-go --global");
+process.stdout.write("ok");
+"""
+        script = script.replace("@MODEL_JS@", str(DASHBOARD / "model.js"))
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "ok")
+
+
+    def test_favorites_race_and_serialized_saves(self):
+        script = r"""
+import assert from "node:assert/strict";
+
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.className = "";
+    this.children = [];
+    this.parentNode = null;
+    this.attributes = new Map();
+    this.dataset = {};
+    this.listeners = new Map();
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.title = "";
+    this._text = "";
+    this.classList = {
+      add: (...cs) => {
+        const s = new Set(this.className.split(/\s+/).filter(Boolean));
+        cs.forEach((c) => s.add(c));
+        this.className = [...s].join(" ");
+      },
+      remove: (...cs) => {
+        const s = new Set(this.className.split(/\s+/).filter(Boolean));
+        cs.forEach((c) => s.delete(c));
+        this.className = [...s].join(" ");
+      },
+      toggle: (c, force) => {
+        const has = this.classList.contains(c);
+        const on = force === undefined ? !has : Boolean(force);
+        if (on) this.classList.add(c); else this.classList.remove(c);
+        return on;
+      },
+      contains: (c) => this.className.split(/\s+/).includes(c),
+    };
+  }
+  get textContent() { return this._text || this.children.map((c) => c.textContent).join(""); }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  set innerHTML(v) { this._html = String(v); }
+  get innerHTML() { return this._html || ""; }
+  append(...kids) {
+    for (const k of kids) {
+      if (!k || typeof k === "string") continue;
+      k.parentNode = this;
+      this.children.push(k);
+    }
+  }
+  replaceChildren(...kids) { this.children = []; this.append(...kids); }
+  remove() {
+    if (!this.parentNode) return;
+    this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    this.parentNode = null;
+  }
+  insertAdjacentHTML() {}
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.get(k) ?? null; }
+  hasAttribute(k) { return this.attributes.has(k); }
+  removeAttribute(k) { this.attributes.delete(k); }
+  addEventListener(type, fn) {
+    const list = this.listeners.get(type) || [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  dispatchEvent(ev) {
+    for (const fn of this.listeners.get(ev.type) || []) fn(ev);
+  }
+  click() { this.dispatchEvent({ type: "click", stopPropagation() {} }); }
+  contains(node) {
+    if (node === this) return true;
+    return this.children.some((c) => c.contains(node));
+  }
+  focus() { globalThis.document.activeElement = this; }
+  querySelector(sel) { return findAll(this, sel)[0] || null; }
+  querySelectorAll(sel) { return findAll(this, sel); }
+}
+
+function matches(el, sel) {
+  const parts = sel.split(".").filter(Boolean);
+  if (sel.startsWith(".")) return parts.every((c) => el.classList.contains(c));
+  const [tag, ...cls] = parts;
+  return el.tagName === tag.toUpperCase() && cls.every((c) => el.classList.contains(c));
+}
+function findAll(root, sel) {
+  const out = [];
+  const walk = (n) => {
+    for (const c of n.children || []) {
+      if (matches(c, sel)) out.push(c);
+      walk(c);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+const body = new El("body");
+globalThis.document = {
+  body,
+  activeElement: null,
+  createElement: (tag) => new El(tag),
+  createTextNode: (t) => ({ textContent: String(t), children: [] }),
+  querySelector: () => null,
+  addEventListener() {},
+  removeEventListener() {},
+};
+const winListeners = new Map();
+globalThis.window = {
+  addEventListener(type, fn) {
+    const list = winListeners.get(type) || [];
+    list.push(fn);
+    winListeners.set(type, list);
+  },
+  removeEventListener(type, fn) {
+    const list = winListeners.get(type) || [];
+    winListeners.set(type, list.filter((f) => f !== fn));
+  },
+};
+globalThis.history = {
+  state: null,
+  pushState(s) { this.state = s; },
+  back() {
+    this.state = null;
+    for (const fn of [...(winListeners.get("popstate") || [])]) fn({});
+  },
+};
+globalThis.window.history = globalThis.history;
+
+const { createModelPicker } = await import("file://@MODEL_JS@");
+
+const providers = [
+  { slug: "opencode-go", name: "OpenCode Go", authenticated: true, models: ["go/a", "go/b", "go/c"] },
+];
+
+let getDeferred = null;
+let inFlightPuts = 0;
+let maxConcurrentPuts = 0;
+const putQueue = [];
+
+const chip = new El("button");
+const picker = createModelPicker({
+  rpc: async (method) => {
+    if (method === "model.options") return { model: "go/a", provider: "opencode-go", providers };
+    return {};
+  },
+  api: (path, init = {}) => {
+    if (path === "/api/plugins/hermes-mini/provider-key-fields") return Promise.resolve({ providers: {} });
+    if (path === "/api/plugins/hermes-mini/model-favorites") {
+      if (init.method === "PUT") {
+        inFlightPuts += 1;
+        maxConcurrentPuts = Math.max(maxConcurrentPuts, inFlightPuts);
+        const body = JSON.parse(init.body);
+        return new Promise((resolve, reject) => {
+          putQueue.push({
+            items: body.items,
+            resolve: (items) => { inFlightPuts -= 1; resolve({ items }); },
+            reject: (err) => { inFlightPuts -= 1; reject(err); },
+          });
+        });
+      }
+      if (getDeferred) return getDeferred.promise;
+      return Promise.resolve({ items: [] });
+    }
+    return Promise.resolve({});
+  },
+  getSid: () => "sid-1",
+  isDraft: () => false,
+  isBusy: () => false,
+  confirmDialog: async () => true,
+  showToast: () => {},
+  chip,
+});
+
+const settle = () => new Promise((r) => setTimeout(r, 15));
+const stars = () => findAll(findAll(body, ".model-group").find((g) => g.dataset.slug === "opencode-go"), ".model-star");
+const favRows = () => {
+  const sec = findAll(body, ".model-favorites")[0];
+  return sec ? findAll(sec, ".model-option-row") : [];
+};
+
+// Cold open (loads options and empty favorites)
+chip.click();
+await settle();
+picker.close();
+await settle();
+
+// 1. Warm open with a slow background GET; tap star A before GET finishes.
+let resolveSlowGet;
+getDeferred = { promise: new Promise((r) => { resolveSlowGet = r; }) };
+chip.click();
+await settle();
+stars()[0].click(); // star go/a while GET is still pending
+assert.equal(favRows().length, 1);
+assert.equal(putQueue.length, 1);
+// Slow GET now resolves with stale empty server state: must NOT clobber go/a.
+resolveSlowGet({ items: [] });
+await settle();
+assert.equal(favRows().length, 1, "stale GET must not overwrite a newer toggle");
+putQueue.shift().resolve([{ provider: "opencode-go", model: "go/a" }]);
+await settle();
+assert.equal(favRows().length, 1);
+
+// 2. Rapid taps (go/b then go/c) while first PUT is in flight: serialized (max 1 concurrent PUT).
+// First PUT succeeds (saving [a, b]), follow-up PUT fails -> must revert to [a, b], not [a]!
+stars()[1].click(); // star go/b -> PUT 1 starts
+stars()[2].click(); // star go/c -> waits for PUT 1
+assert.equal(putQueue.length, 1, "second PUT waits until first finishes");
+assert.equal(maxConcurrentPuts, 1, "PUTs are strictly serialized");
+assert.deepEqual(putQueue[0].items, [
+  { provider: "opencode-go", model: "go/a" },
+  { provider: "opencode-go", model: "go/b" },
+]);
+putQueue.shift().resolve([
+  { provider: "opencode-go", model: "go/a" },
+  { provider: "opencode-go", model: "go/b" },
+]);
+await settle();
+assert.equal(putQueue.length, 1, "follow-up PUT fires with latest list");
+assert.equal(maxConcurrentPuts, 1);
+assert.deepEqual(putQueue[0].items, [
+  { provider: "opencode-go", model: "go/a" },
+  { provider: "opencode-go", model: "go/b" },
+  { provider: "opencode-go", model: "go/c" },
+]);
+putQueue.shift().reject(new Error("network blip"));
+await settle();
+assert.equal(favRows().length, 2, "reverts to last server-confirmed [a, b], keeping go/b");
+assert.equal(stars()[1].getAttribute("aria-pressed"), "true");
+assert.equal(stars()[2].getAttribute("aria-pressed"), "false");
+
+process.stdout.write("ok");
+"""
+        script = script.replace("@MODEL_JS@", str(DASHBOARD / "model.js"))
+        run = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "ok")
+
 class SkillNarrationTest(unittest.TestCase):
     """Only the tool that writes a skill claims an update; reading or listing replaces that line, never inherits it."""
 

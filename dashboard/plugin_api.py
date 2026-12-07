@@ -219,10 +219,10 @@ def _subscription_from_body(body: dict[str, Any], user_agent: str) -> dict[str, 
     }
 
 
-async def _json_body(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+async def _json_body(request: Request, limit: int = MAX_BODY_BYTES) -> tuple[dict[str, Any] | None, JSONResponse | None]:
     raw = await request.body()
-    if len(raw) > MAX_BODY_BYTES:
-        log.warning("push: body too large (%d bytes)", len(raw))
+    if len(raw) > limit:
+        log.warning("body too large (%d bytes)", len(raw))
         return None, JSONResponse({"detail": "body too large"}, status_code=413)
     try:
         body = json.loads(raw or b"{}")
@@ -2244,6 +2244,97 @@ async def delete_bookmark(item_id: int):
         if conn is not None:
             conn.close()
     return JSONResponse({"ok": True})
+
+
+# ---------- model favorites ----------
+# Models the person starred in the Model sheet, one small JSON file shared by every device. A favorite is a
+# (provider, model) pair: the list survives a provider being disconnected or a model being retired, and the sheet
+# draws only the pairs that resolve against model.options right now. A missing or corrupt file reads as [].
+
+MAX_MODEL_FAVORITES = 200
+MAX_MODEL_FAVORITE_CHARS = 200
+# 200 pairs of real provider/model ids are well past the push payload limit; this route reads its own bounded body.
+MAX_MODEL_FAVORITES_BODY_BYTES = 64 * 1024
+_MODEL_FAVORITES_LOCK = threading.Lock()
+
+
+def _model_favorites_path() -> Path:
+    return core.data_file("model-favorites.json")
+
+
+def _read_model_favorites() -> list[dict[str, str]]:
+    try:
+        data = json.loads(_model_favorites_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except Exception as exc:  # noqa: BLE001 - a bad file means "no favorites", never a broken sheet
+        log.warning("model favorites unreadable: %s", exc)
+        return []
+    raw_items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+    items: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        provider = raw.get("provider")
+        model = raw.get("model")
+        if not isinstance(provider, str) or not isinstance(model, str):
+            continue
+        provider = provider.strip()
+        model = model.strip()
+        if not provider or not model or len(provider) > MAX_MODEL_FAVORITE_CHARS or len(model) > MAX_MODEL_FAVORITE_CHARS:
+            continue
+        if (provider, model) in seen:
+            continue
+        seen.add((provider, model))
+        items.append({"provider": provider, "model": model})
+        if len(items) >= MAX_MODEL_FAVORITES:
+            break
+    return items
+
+
+@router.get("/model-favorites")
+async def get_model_favorites():
+    return JSONResponse({"items": _read_model_favorites()})
+
+
+@router.put("/model-favorites")
+async def put_model_favorites(request: Request):
+    body, error = await _json_body(request, MAX_MODEL_FAVORITES_BODY_BYTES)
+    if error is not None:
+        return error
+    assert body is not None
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list):
+        return JSONResponse({"detail": "items must be a list of {provider, model} pairs"}, status_code=400)
+    clean: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            return JSONResponse({"detail": "items must be a list of {provider, model} pairs"}, status_code=400)
+        provider = raw.get("provider")
+        model = raw.get("model")
+        if not isinstance(provider, str) or not isinstance(model, str):
+            return JSONResponse({"detail": "items must be a list of {provider, model} pairs"}, status_code=400)
+        provider = provider.strip()
+        model = model.strip()
+        if not provider or not model or len(provider) > MAX_MODEL_FAVORITE_CHARS or len(model) > MAX_MODEL_FAVORITE_CHARS:
+            return JSONResponse({"detail": "provider and model must be non-empty strings under 200 characters"}, status_code=400)
+        if (provider, model) in seen:
+            continue
+        seen.add((provider, model))
+        clean.append({"provider": provider, "model": model})
+        if len(clean) >= MAX_MODEL_FAVORITES:
+            break
+    try:
+        with _MODEL_FAVORITES_LOCK:
+            _atomic_json(_model_favorites_path(), {"items": clean})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("model favorites save failed: %s", exc)
+        return JSONResponse({"detail": "could not save favorites"}, status_code=500)
+    return JSONResponse({"items": clean})
 
 
 # ---------- activity trees (per-turn narration outlines) ----------

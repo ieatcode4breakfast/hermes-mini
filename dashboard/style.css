@@ -2611,6 +2611,41 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
 .model-option.on::after {
   content: ""; width: 5px; height: 10px; flex: 0 0 auto; margin: 0 4px 3px 2px; border: solid var(--accent); border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
+/* A model row is the selectable button plus its star as a sibling, never a button inside a button. */
+.model-option-row {
+  display: flex; align-items: center; gap: 2px; border-radius: 14px; padding-right: 4px;
+  transition: background-color 140ms ease;
+}
+.model-option-row:has(> .model-option:active) { background: var(--zebra); }
+:where(:root[data-input="mouse"]) .model-option-row:hover:not(:has(> .model-option:disabled)) { background: var(--zebra); }
+.model-option-row.on,
+.model-option-row:has(> .model-option.on) { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.model-option-row > .model-option { flex: 1 1 auto; min-width: 0; padding-right: 6px; background: transparent; }
+.model-option-row > .model-option:active,
+.model-option-row > .model-option.on,
+:where(:root[data-input="mouse"]) .model-option-row > .model-option:hover:not(:active):not(:disabled) { background: transparent; }
+.model-star {
+  flex: 0 0 auto; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; color: var(--muted); cursor: pointer;
+  transition: opacity 150ms ease, color 140ms ease, background-color 160ms ease;
+}
+.model-star svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; }
+.model-star.on { color: var(--accent); }
+.model-star.on svg { fill: currentColor; }
+.model-star:active { background: var(--zebra); color: var(--fg); }
+.model-star:focus-visible { outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
+:where(:root[data-input="mouse"]) .model-star:hover { background: var(--zebra); }
+/* On a mouse an unstarred star waits for the row's hover or keyboard focus; a starred one is always visible. Touch
+   keeps every star visible. */
+:where(:root[data-input="mouse"]) .model-option-row .model-star:not(.on) { opacity: 0; pointer-events: none; }
+:where(:root[data-input="mouse"]) .model-option-row:hover .model-star:not(.on),
+:where(:root[data-input="mouse"]) .model-option-row:focus-within .model-star:not(.on) { opacity: 1; pointer-events: auto; }
+.model-favorite-provider {
+  flex: 0 1 auto; min-width: 0; color: var(--muted); font-size: 13px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.model-favorite-row .model-option-price { flex: 0 0 auto; }
 /* "Providers +": a small pill button, right-aligned under the list, resting on a faint fill so it reads as a button. */
 .model-add {
   align-self: flex-end; width: auto; min-height: 0; height: 34px; margin: 8px 6px 2px 0; padding: 0 12px 0 14px; gap: 6px;
@@ -2695,7 +2730,7 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
 }
 .provider-command:active { transform: scale(0.97); }
 @media (prefers-reduced-motion: reduce) {
-  .model-sheet, .model-sheet.open, .model-provider::after, .model-provider-row::after, .approval-tab, .approval-tab-prefix, .model-tab, .model-option, .approval-option, .model-add, .provider-disconnect { transition: none; }
+  .model-sheet, .model-sheet.open, .model-provider::after, .model-provider-row::after, .approval-tab, .approval-tab-prefix, .model-tab, .model-option, .approval-option, .model-add, .provider-disconnect, .model-option-row, .model-star { transition: none; }
   .identity:not(.flying):not(.lowering) .avatar, .card:not(.resolved), .todo-check.checked, .inbox-new, .tray .item { animation: none; }
   .audio-bar, .audio-play, .audio-down { transition: none; }
   .audio-card.loading-meta .audio-bar { animation: none; }

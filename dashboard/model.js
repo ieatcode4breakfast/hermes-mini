@@ -16,6 +16,9 @@ import { displayModelName } from "./model-name.js";
 const EFFORTS = [["none", "Off"], ["low", "Low"], ["medium", "Med"], ["high", "High"], ["xhigh", "XHigh"], ["max", "Max"]];
 const LONG_PRESS_MS = 550;
 const NOUS_SIGN_IN = "Sign in to Nous Portal in Hermes.";
+const MODEL_FAVORITES_API = "/api/plugins/hermes-mini/model-favorites";
+// One star: CSS fills it when the model is kept, leaving an outline when it is not.
+const STAR_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.9.9-4.3 4.2 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.8l5.9-.9z"/></svg>';
 // Same model families Hermes warns about. The gateway supplies any additional warnings after switching.
 const HERMES_CHAT_MODEL = /(?:^|[/:])hermes[-_ ]?[34](?:[-_.:]|$)/i;
 
@@ -146,6 +149,12 @@ export function createModelPicker({
   let providerBodySeq = 0;
   let view = 0;
   let picking = false;
+  let favorites = []; // saved {provider, model} pairs, in the order the server keeps them
+  let confirmedFavorites = []; // last server-confirmed favorites list (from GET or a succeeded PUT)
+  let favoritesLoading = null;
+  let favoritesSaving = null;
+  let favoritesSeq = 0;
+  let favoritesOpen = true; // expanded on each open; a background refresh keeps the person's choice
 
   function targetKey() {
     return isDraft() ? "__draft__" : (getSid() || "__none__");
@@ -388,6 +397,177 @@ export function createModelPicker({
         });
     }
     return keyFieldsLoad;
+  }
+
+  // ---------- favorites ----------
+  // A favorite is a (provider, model) pair saved on the plugin (data/hermes-mini/model-favorites.json), shared by
+  // every device. The stored list keeps pairs whose provider is disconnected or whose model is retired, so
+  // reconnecting brings the star back; the section above the providers draws only the pairs that resolve now.
+
+  function normalizeFavorite(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
+    const model = typeof raw.model === "string" ? raw.model.trim() : "";
+    return provider && model ? { provider, model } : null;
+  }
+
+  function favoritePairs(list) {
+    const out = [];
+    const seen = new Set();
+    for (const raw of Array.isArray(list) ? list : []) {
+      const pair = normalizeFavorite(raw);
+      if (!pair) continue;
+      const key = `${pair.provider}\u0000${pair.model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(pair);
+      if (out.length >= 200) break;
+    }
+    return out;
+  }
+
+  function isFavorite(provider, model) {
+    return favorites.some((pair) => pair.provider === provider && pair.model === model);
+  }
+
+  async function loadFavorites() {
+    if (typeof api !== "function") return favorites; // unit tests build the picker without the fetch helper
+    if (favoritesLoading) return favoritesLoading;
+    const seq = favoritesSeq;
+    const pending = api(MODEL_FAVORITES_API)
+      .then((data) => {
+        if (seq === favoritesSeq && data && Array.isArray(data.items)) {
+          favorites = favoritePairs(data.items);
+          confirmedFavorites = favorites;
+        }
+        return favorites;
+      })
+      .catch(() => favorites) // offline: keep what the sheet last knew
+      .finally(() => {
+        if (favoritesLoading === pending) favoritesLoading = null;
+      });
+    favoritesLoading = pending;
+    return pending;
+  }
+
+  // Only pairs selectable right now: a connected provider, a model it still lists, not one Hermes marks
+  // unavailable. Everything else stays saved but is not drawn, so a stale row never appears.
+  function availableFavorites() {
+    const out = [];
+    for (const pair of favorites) {
+      const row = (options?.providers || []).find((entry) => entry.slug === pair.provider);
+      if (!row || row.authenticated === false) continue;
+      if (!(row.models || []).includes(pair.model)) continue;
+      if ((row.unavailable_models || []).includes(pair.model)) continue;
+      out.push({ provider: pair.provider, model: pair.model, row });
+    }
+    return out;
+  }
+
+  // Optimistic: the star flips at once and a serialized PUT follows; a failure restores the last confirmed list.
+  async function toggleFavorite(provider, model) {
+    const starred = isFavorite(provider, model);
+    favorites = starred
+      ? favorites.filter((pair) => !(pair.provider === provider && pair.model === model))
+      : [...favorites, { provider, model }];
+    favoritesSeq += 1;
+    if (sheet && sheet.classList.contains("open")) renderList();
+    if (typeof api !== "function") {
+      confirmedFavorites = favorites;
+      return;
+    }
+    return flushFavoritesSave();
+  }
+
+  // Serializes PUTs so rapid star taps never race out of order on the server, and keeps confirmedFavorites synced
+  // with the last server-confirmed list so a failed final save always reverts to true server state.
+  function flushFavoritesSave() {
+    if (favoritesSaving) return favoritesSaving;
+    favoritesSaving = (async () => {
+      try {
+        while (true) {
+          const seq = favoritesSeq;
+          const payload = favorites;
+          try {
+            const data = await api(MODEL_FAVORITES_API, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ items: payload }),
+            });
+            confirmedFavorites = data && Array.isArray(data.items) ? favoritePairs(data.items) : payload;
+            if (seq === favoritesSeq) {
+              favorites = confirmedFavorites;
+              break;
+            }
+          } catch (error) {
+            if (seq === favoritesSeq) {
+              favorites = confirmedFavorites;
+              showPersistentToast("Couldn\u2019t update favorites.", { detail: errorText(error) });
+              break;
+            }
+          }
+        }
+        if (sheet && sheet.classList.contains("open")) renderList();
+      } finally {
+        favoritesSaving = null;
+      }
+    })();
+    return favoritesSaving;
+  }
+
+  function starButton(provider, model) {
+    const starred = isFavorite(provider, model);
+    const btn = document.createElement("button");
+    btn.className = starred ? "model-star on" : "model-star";
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", starred ? "true" : "false");
+    const name = displayModelName(model);
+    const label = starred ? `Remove ${name} from favorites` : `Add ${name} to favorites`;
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
+    btn.innerHTML = STAR_ICON;
+    btn.addEventListener("click", (event) => {
+      event?.stopPropagation?.();
+      void toggleFavorite(provider, model);
+    });
+    return btn;
+  }
+
+  function favoritesSection(available) {
+    const section = node("section", "model-group model-favorites");
+    section.dataset.slug = "__favorites__";
+    section.classList.toggle("open", favoritesOpen);
+    const header = node("button", "model-provider");
+    header.type = "button";
+    header.setAttribute("aria-expanded", favoritesOpen ? "true" : "false");
+    header.append(node("span", "model-provider-name", "Favorites"));
+    header.addEventListener("click", () => {
+      favoritesOpen = !favoritesOpen;
+      section.classList.toggle("open", favoritesOpen);
+      header.setAttribute("aria-expanded", favoritesOpen ? "true" : "false");
+    });
+    const body = node("div", "model-options");
+    const current = selectedModel();
+    for (const entry of available) {
+      const wrap = node("div", "model-option-row model-favorite-row");
+      const item = node("button", "model-option");
+      item.type = "button";
+      const on = entry.model === current.model && entry.provider === current.provider;
+      wrap.classList.toggle("on", on);
+      item.classList.toggle("on", on);
+      if (on) item.setAttribute("aria-current", "true");
+      const label = node("span", "model-option-name", displayModelName(entry.model));
+      label.title = entry.model; // the exact id, for telling look-alikes apart
+      item.append(label);
+      item.append(node("span", "model-favorite-provider", entry.row.name || entry.provider));
+      const price = priceText(entry.row.pricing?.[entry.model]);
+      if (price) item.append(node("span", "model-option-price", price));
+      item.addEventListener("click", () => void pickModel(entry.model, entry.provider));
+      wrap.append(item, starButton(entry.provider, entry.model));
+      body.append(wrap);
+    }
+    section.append(header, body);
+    return section;
   }
 
   function currentCaps() {
@@ -772,6 +952,7 @@ export function createModelPicker({
     const expanded = resetExpanded
       ? new Set()
       : new Set(Array.from(list.querySelectorAll(".model-group.open")).map((g) => g.dataset.slug).filter(Boolean));
+    if (resetExpanded) favoritesOpen = true; // expanded on open; kept across background refreshes
     list.replaceChildren();
     const rows = (options?.providers || []).filter((row) => row.authenticated !== false && (row.models || []).length);
     if (!rows.length) {
@@ -781,6 +962,10 @@ export function createModelPicker({
     }
     const query = parts.search.value.trim().toLowerCase();
     const current = selectedModel();
+    // The Favorites section sits above the providers, and only while the search box is empty: search results would
+    // otherwise repeat the same model twice.
+    const available = query ? [] : availableFavorites();
+    if (available.length) list.append(favoritesSection(available));
     const ordered = [...rows].sort((a, b) => Number(b.slug === current.provider) - Number(a.slug === current.provider));
     for (const row of ordered) {
       // The search matches the id, the friendly name, or the provider.
@@ -817,9 +1002,12 @@ export function createModelPicker({
       const body = node("div", "model-options");
       const unavailable = new Set(row.unavailable_models || []);
       for (const model of models) {
+        // The selectable row and its star are siblings: a button never nests inside another button.
+        const wrap = node("div", "model-option-row");
         const item = node("button", "model-option");
         item.type = "button";
         const on = model === current.model && row.slug === current.provider;
+        wrap.classList.toggle("on", on);
         item.classList.toggle("on", on);
         if (on) item.setAttribute("aria-current", "true");
         item.disabled = unavailable.has(model);
@@ -829,7 +1017,8 @@ export function createModelPicker({
         const price = priceText(row.pricing?.[model]);
         if (price) item.append(node("span", "model-option-price", price));
         item.addEventListener("click", () => void pickModel(model, row.slug));
-        body.append(item);
+        wrap.append(item, starButton(row.slug, model));
+        body.append(wrap);
       }
       group.append(headerRow, body);
       list.append(group);
@@ -1038,13 +1227,13 @@ export function createModelPicker({
     // Cold open: load the fast cached list first so models appear right away, then live-refresh in the background.
     // Warm open: key-field map + silent live refresh update in place while keeping any expanded groups open.
     if (!options) {
-      await Promise.all([reload(false), loadKeyFields()]);
+      await Promise.all([reload(false), loadKeyFields(), loadFavorites()]);
       if (view !== viewAtStart) return;
       renderList();
       void reload(true, { silent: true });
       return;
     }
-    await Promise.all([reload(true, { silent: true }), loadKeyFields()]);
+    await Promise.all([reload(true, { silent: true }), loadKeyFields(), loadFavorites()]);
     if (view !== viewAtStart) return;
     renderList();
   }
