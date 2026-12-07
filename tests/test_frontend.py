@@ -1435,6 +1435,22 @@ process.stdout.write("ok");
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, "ok")
 
+class DrawerSwipeTest(unittest.TestCase):
+    """Swiping left inside the open mobile drawer must lock the touch and close cleanly on drag or flick."""
+
+    def test_touch_swipe_handlers_lock_and_track_velocity(self):
+        drawer = (DASHBOARD / "drawer.js").read_text(encoding="utf-8")
+        self.assertIn('surface.addEventListener("touchstart", startSwipe, { passive: true });', drawer)
+        self.assertIn('surface.addEventListener("touchmove", moveSwipe, { passive: false });', drawer)
+        self.assertIn('surface.addEventListener("touchend", endDrag, { passive: true });', drawer)
+        self.assertIn("if (event.cancelable !== false) event.preventDefault();", drawer)
+        self.assertIn("if (isDocked() || !st.open || st.sorting || st.menu || st.rename) return;", drawer)
+        self.assertIn("Math.abs(dy) > Math.abs(dx) * 1.25", drawer)
+        self.assertIn("vx < -0.35", drawer)
+        self.assertIn("if (event.cancelable === false) {", drawer)
+        self.assertIn("if (drag && drag.active) {", drawer)
+        self.assertIn("releaseClickSuppression();", drawer)
+
 class SkillNarrationTest(unittest.TestCase):
     """Only the tool that writes a skill claims an update; reading or listing replaces that line, never inherits it."""
 

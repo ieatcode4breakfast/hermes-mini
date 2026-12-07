@@ -9,7 +9,7 @@ const PAGE_SIZE = 40;
 const FOREIGN_PAGE_SIZE = 20;
 const LONG_PRESS_MS = 450;
 const MOVE_CANCEL_PX = 10;
-const SWIPE_CLOSE_RATIO = 0.35;
+const SWIPE_CLOSE_RATIO = 0.28;
 // Scheduled runs and internal workers stay out of the list. Child/subagent runs are already hidden by the server's
 // default listing (exclude_children), and branch/compression children are kept on purpose, so no client filter here.
 const HIDDEN_SOURCES = ["cron", "oneshot", "tool", "kanban"];
@@ -634,7 +634,15 @@ export function createDrawer(deps) {
     return frag;
   }
 
+  let drag = null;
+  let deferredRender = null;
+  let suppressClickTimer = 0;
+
   function render({ keepScroll = true } = {}) {
+    if (drag && drag.active) {
+      deferredRender = { keepScroll: deferredRender ? (deferredRender.keepScroll && keepScroll) : keepScroll };
+      return;
+    }
     const keep = keepScroll ? list.scrollTop : 0;
     const active = document.activeElement;
     const focusKey = active && drawer.contains(active) ? (active.dataset.id ? `row:${active.dataset.id}` : active.id ? `id:${active.id}` : "") : "";
@@ -1541,33 +1549,104 @@ export function createDrawer(deps) {
   observer.observe(sentinel);
 
   // ---------- swipe left to close: the drawer follows the finger and snaps back or closes ----------
-  // The same handlers serve a swipe that starts on the drawer and one that starts on the scrim beside it. A scrim
-  // gesture that moves at all is not treated as a tap; a still tap closes as before.
+  // Uses touch events with a non-passive touchmove so once a leftward swipe locks in, preventDefault() stops the
+  // scrollable chat list inside the drawer from hijacking the gesture on slight vertical thumb drift. The same
+  // handlers serve a swipe starting inside the drawer and one starting on the scrim beside it.
 
-  let drag = null;
   let swallowScrimClick = false;
 
+  function findTouch(list, id) {
+    if (!list) return null;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].identifier === id) return list[i];
+    }
+    return null;
+  }
+
+  function resetDragVisuals() {
+    drawer.classList.remove("dragging");
+    drawer.style.transform = "";
+    scrim.style.opacity = "";
+  }
+
+  function flushDeferredRender(closing = false) {
+    const pending = deferredRender;
+    deferredRender = null;
+    if (!closing && pending && st.open) render(pending);
+  }
+
+  function releaseClickSuppression() {
+    if (suppressClickTimer) clearTimeout(suppressClickTimer);
+    suppressClickTimer = setTimeout(() => {
+      suppressClickTimer = 0;
+      st.suppressClick = false;
+    }, 50);
+  }
+
   function startSwipe(event) {
-    if (isDocked() || event.pointerType !== "touch" || !st.open) return;
+    if (isDocked() || !st.open || st.sorting || st.menu || st.rename) return;
+    if (!event.touches || event.touches.length !== 1) return;
+    const touch = event.touches[0];
     const fromScrim = event.currentTarget === scrim;
     if (fromScrim) swallowScrimClick = false;
-    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, t: performance.now(), dx: 0, active: false, fromScrim };
+    const now = performance.now();
+    drag = {
+      id: touch.identifier,
+      x: touch.clientX,
+      y: touch.clientY,
+      t: now,
+      lastX: touch.clientX,
+      lastT: now,
+      vx: 0,
+      dx: 0,
+      active: false,
+      fromScrim,
+    };
   }
 
   function moveSwipe(event) {
-    if (!drag || event.pointerId !== drag.id) return;
-    const dx = event.clientX - drag.x;
-    const dy = event.clientY - drag.y;
+    if (!drag) return;
+    if (event.touches && event.touches.length > 1) {
+      const wasActive = drag.active;
+      drag = null;
+      if (wasActive) {
+        resetDragVisuals();
+        releaseClickSuppression();
+        flushDeferredRender(false);
+      }
+      return;
+    }
+    const touch = findTouch(event.touches, drag.id);
+    if (!touch) return;
+    const dx = touch.clientX - drag.x;
+    const dy = touch.clientY - drag.y;
     if (!drag.active) {
-      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      if (event.cancelable === false) {
+        drag = null; // native vertical scroll already claimed this gesture
+        return;
+      }
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
       if (drag.fromScrim) swallowScrimClick = true; // a moving scrim gesture is never a tap
-      if (dx > 0 || Math.abs(dy) > Math.abs(dx)) {
-        drag = null; // a rightward or vertical move is a scroll or nothing
+      // Allow a natural slightly-diagonal thumb arc (~51°) before yielding to vertical list scroll.
+      if (dx > 0 || Math.abs(dy) > Math.abs(dx) * 1.25) {
+        drag = null;
         return;
       }
       drag.active = true;
+      if (suppressClickTimer) {
+        clearTimeout(suppressClickTimer);
+        suppressClickTimer = 0;
+      }
       st.suppressClick = true;
       drawer.classList.add("dragging");
+    }
+    if (event.cancelable !== false) event.preventDefault();
+    const now = performance.now();
+    const dt = now - drag.lastT;
+    if (dt >= 8) {
+      drag.vx = (touch.clientX - drag.lastX) / dt;
+      drag.lastX = touch.clientX;
+      drag.lastT = now;
     }
     drag.dx = Math.min(0, dx);
     drawer.style.transform = `translateX(${drag.dx}px)`;
@@ -1575,24 +1654,29 @@ export function createDrawer(deps) {
   }
 
   const endDrag = (event) => {
-    if (!drag || event.pointerId !== drag.id) return;
+    if (!drag) return;
+    const touch = findTouch(event.changedTouches, drag.id);
+    if (!touch) return;
     const finished = drag;
     drag = null;
     if (!finished.active) return;
-    const elapsed = Math.max(1, performance.now() - finished.t);
-    const fast = finished.dx < -20 && finished.dx / elapsed < -0.5;
-    const shouldClose = -finished.dx > drawer.offsetWidth * SWIPE_CLOSE_RATIO || fast;
-    drawer.classList.remove("dragging");
-    drawer.style.transform = "";
-    scrim.style.opacity = "";
+    const now = performance.now();
+    const tailDt = now - finished.lastT;
+    const vx = tailDt >= 8 && tailDt < 150 ? (touch.clientX - finished.lastX) / tailDt : finished.vx;
+    const totalElapsed = Math.max(1, now - finished.t);
+    const fast = finished.dx < -20 && (vx < -0.35 || finished.dx / totalElapsed < -0.4);
+    const shouldClose = -finished.dx > drawer.offsetWidth * SWIPE_CLOSE_RATIO || (event.type !== "touchcancel" && fast);
+    resetDragVisuals();
+    releaseClickSuppression();
+    flushDeferredRender(shouldClose);
     if (shouldClose) closeDrawer();
   };
 
   for (const surface of [drawer, scrim]) {
-    surface.addEventListener("pointerdown", startSwipe);
-    surface.addEventListener("pointermove", moveSwipe);
-    surface.addEventListener("pointerup", endDrag);
-    surface.addEventListener("pointercancel", endDrag);
+    surface.addEventListener("touchstart", startSwipe, { passive: true });
+    surface.addEventListener("touchmove", moveSwipe, { passive: false });
+    surface.addEventListener("touchend", endDrag, { passive: true });
+    surface.addEventListener("touchcancel", endDrag, { passive: true });
   }
 
   // ---------- docked mode (app.js owns the query; this only reacts) ----------
@@ -1602,6 +1686,7 @@ export function createDrawer(deps) {
   function dockedChanged(docked) {
     if (docked) {
       drag = null;
+      deferredRender = null;
       swallowScrimClick = false;
       drawer.classList.remove("dragging");
       drawer.style.transform = "";
