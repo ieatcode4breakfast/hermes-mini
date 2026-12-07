@@ -2779,14 +2779,7 @@ function addUserBubble(text, attachments, animateIn = false, meta = {}) {
   if (media) row.append(media);
   if (names.length) {
     const chips = el("div", "file-chips");
-    for (const name of names) {
-      const chip = el("span", "file-chip");
-      chip.insertAdjacentHTML("beforeend",
-        '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>');
-      chip.append(el("span", "file-chip-name", name));
-      chip.title = name;
-      chips.append(chip);
-    }
+    for (const name of names) chips.append(makeFileChip(name));
     row.append(chips);
   }
   if (text) {
@@ -6882,12 +6875,31 @@ async function answerConnection(entry, result) {
 
 // ---------- composer: attachments ----------
 
+const FILE_CHIP_ICON =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>';
+
+function makeFileChip(name, tag = "span") {
+  const chip = el(tag, "file-chip");
+  chip.insertAdjacentHTML("beforeend", FILE_CHIP_ICON);
+  chip.append(el("span", "file-chip-name", name));
+  chip.title = name;
+  return chip;
+}
+
 function renderTray() {
   els.tray.replaceChildren();
   els.tray.hidden = state.attachments.length === 0;
   state.attachments.forEach((item, index) => {
-    const box = el("div", "item");
+    const remove = el("button", "x", "×");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Remove ${item.file.name}`);
+    remove.addEventListener("click", () => {
+      const [gone] = state.attachments.splice(index, 1);
+      if (gone && gone.url) URL.revokeObjectURL(gone.url);
+      renderTray();
+    });
     if (item.url) {
+      const box = el("div", "item");
       const img = el("img");
       img.src = item.url;
       img.alt = item.file.name;
@@ -6903,20 +6915,13 @@ function renderTray() {
           .map((att) => ({ url: att.url, alt: att.file.name }));
         openViewer(gallery, Math.max(0, gallery.findIndex((entry) => entry.url === item.url)));
       });
-      box.append(view);
+      box.append(view, remove);
+      els.tray.append(box);
     } else {
-      box.append(el("span", "", item.file.name));
+      const chip = makeFileChip(item.file.name, "div");
+      chip.append(remove);
+      els.tray.append(chip);
     }
-    const remove = el("button", "x", "×");
-    remove.type = "button";
-    remove.setAttribute("aria-label", `Remove ${item.file.name}`);
-    remove.addEventListener("click", () => {
-      const [gone] = state.attachments.splice(index, 1);
-      if (gone && gone.url) URL.revokeObjectURL(gone.url);
-      renderTray();
-    });
-    box.append(remove);
-    els.tray.append(box);
   });
 }
 

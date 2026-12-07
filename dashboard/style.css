@@ -783,7 +783,7 @@ input, textarea, select { font-family: inherit; }
   padding-left: max(calc(env(safe-area-inset-left) + 16px), calc((100% - 800px) / 2));
   padding-right: max(calc(env(safe-area-inset-right) + 16px), calc((100% - 800px) / 2));
 }
-.tray { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 8px; }
+.tray { display: flex; align-items: flex-end; gap: 8px; overflow-x: auto; padding-bottom: 8px; }
 .tray[hidden] { display: none; }
 /* Drop target while files are dragged over the chat or composer: a tint, no border line. */
 .app.drop-target .log { box-shadow: inset 0 0 0 9999px color-mix(in srgb, var(--accent) 7%, transparent); }
@@ -801,6 +801,15 @@ input, textarea, select { font-family: inherit; }
 .tray .item-view { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; padding: 0; border: 0; border-radius: 0; background: none; color: inherit; font: inherit; appearance: none; -webkit-appearance: none; cursor: zoom-in; }
 .tray .item-view:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .tray .x { position: absolute; top: 2px; right: 2px; width: 20px; height: 20px; border: 0; border-radius: 50%; background: rgba(0, 0, 0, 0.6); color: #fff; font-size: 14px; line-height: 20px; padding: 0; }
+.tray .file-chip { flex: 0 0 auto; padding-right: 6px; animation: badge-pop 240ms var(--ease-spring) backwards; }
+.tray .file-chip .x {
+  position: static; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  background: color-mix(in srgb, var(--fg) 10%, transparent); color: var(--muted);
+}
+:where(:root[data-input="mouse"]) .tray .file-chip .x:hover {
+  background: color-mix(in srgb, var(--fg) 18%, transparent); color: var(--fg);
+}
+.tray .file-chip .x:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .row { display: flex; align-items: flex-end; gap: 8px; }
 /* "+" attach menu: a small popover above the button with Take a photo, Photos and Files. It is drawn in the top layer, so it
    is fixed-positioned and placed by app.js from the "+" button's box on screen (14px above it, left edges together). */
@@ -2731,7 +2740,7 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
 .provider-command:active { transform: scale(0.97); }
 @media (prefers-reduced-motion: reduce) {
   .model-sheet, .model-sheet.open, .model-provider::after, .model-provider-row::after, .approval-tab, .approval-tab-prefix, .model-tab, .model-option, .approval-option, .model-add, .provider-disconnect, .model-option-row, .model-star { transition: none; }
-  .identity:not(.flying):not(.lowering) .avatar, .card:not(.resolved), .todo-check.checked, .inbox-new, .tray .item { animation: none; }
+  .identity:not(.flying):not(.lowering) .avatar, .card:not(.resolved), .todo-check.checked, .inbox-new, .tray .item, .tray .file-chip { animation: none; }
   .audio-bar, .audio-play, .audio-down { transition: none; }
   .audio-card.loading-meta .audio-bar { animation: none; }
   .avatar, .media-img, .file-attach, .menu-icon, .jump-latest, .push-btn, .theme-switch button { transition: none; }

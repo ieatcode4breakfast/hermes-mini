@@ -4757,5 +4757,14 @@ class CanonicalLocalSourceRegressionTest(unittest.TestCase):
         res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_tray_non_photo_attachment_reuses_file_chip(self):
+        app_js = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        css = (DASHBOARD / "style.css").read_text(encoding="utf-8")
+        self.assertIn("function makeFileChip(", app_js)
+        self.assertIn('makeFileChip(item.file.name, "div")', app_js)
+        self.assertIn(".tray .file-chip {", css)
+        self.assertIn(".tray .file-chip .x {", css)
+        self.assertIn("position: static;", css)
+
 if __name__ == "__main__":
     unittest.main()
