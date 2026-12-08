@@ -336,17 +336,18 @@ class MiniComputer:
             log.warning("mini computer: failed to write env file: %s", exc)
 
     def _desktop_env(self) -> dict[str, str]:
-        env = os.environ.copy()
-        env.update(
-            {
-                "DISPLAY": self.display,
-                "XAUTHORITY": str(self.xauth_path),
-                "XDG_CONFIG_HOME": str(self.xdg_dir),
-                "XDG_CACHE_HOME": str(self.xdg_dir / ".cache"),
-                "XDG_DATA_HOME": str(self.xdg_dir / ".local-share"),
-                "CHROME_DISABLE_CRASH_DIALOG": "1",
-            }
-        )
+        env: dict[str, str] = {
+            "DISPLAY": self.display,
+            "XAUTHORITY": str(self.xauth_path),
+            "XDG_CONFIG_HOME": str(self.xdg_dir),
+            "XDG_CACHE_HOME": str(self.xdg_dir / ".cache"),
+            "XDG_DATA_HOME": str(self.xdg_dir / ".local-share"),
+            "CHROME_DISABLE_CRASH_DIALOG": "1",
+        }
+        for key in ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE"):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
         return env
 
     # ---------- Lifecycle (Start / Stop / Idle Sleep) ----------
@@ -816,8 +817,13 @@ class MiniComputer:
 
 
 def _hermes_home() -> Path:
-    raw = os.environ.get("HERMES_HOME", "").strip()
-    return Path(raw).expanduser() if raw else Path.home() / ".hermes"
+    try:
+        from hermes_constants import get_hermes_home  # documented plugin-safe helper
+
+        return Path(get_hermes_home())
+    except Exception:  # noqa: BLE001 - importable from a test harness without Hermes
+        raw = os.environ.get("HERMES_HOME", "").strip()
+        return Path(raw).expanduser() if raw else Path.home() / ".hermes"
 
 
 def _computer_data_dir() -> Path:

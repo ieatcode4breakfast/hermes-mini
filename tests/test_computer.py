@@ -377,3 +377,50 @@ class ComputerCapabilityListenerTest(unittest.TestCase):
         self.assertIn("detail.computer === false && els.screenBtn", body)
         self.assertIn("els.screenBtn.hidden = true", body)
         self.assertIn("detail.dictation === false && els.micBtn", body)
+
+
+class ComputerRuntimeIsolationTest(unittest.TestCase):
+    """Profile-scoped home resolution and minimal subprocess environment for Chrome/xclip."""
+
+    def test_hermes_home_resolves_through_hermes_constants_per_call(self):
+        import types
+        import computer_runtime as cr
+
+        calls = ["/tmp/profile-a", "/tmp/profile-b"]
+        fake_mod = types.SimpleNamespace(get_hermes_home=lambda: calls.pop(0))
+        with mock.patch.dict(sys.modules, {"hermes_constants": fake_mod}):
+            self.assertEqual(cr._hermes_home(), Path("/tmp/profile-a"))
+            self.assertEqual(cr._computer_data_dir(), Path("/tmp/profile-b/data/hermes-mini"))
+
+    def test_hermes_home_falls_back_to_env_without_hermes(self):
+        import computer_runtime as cr
+
+        with mock.patch.dict(sys.modules, {"hermes_constants": None}),                 mock.patch.dict(os.environ, {"HERMES_HOME": "/tmp/fallback-home"}, clear=False):
+            self.assertEqual(cr._hermes_home(), Path("/tmp/fallback-home"))
+
+    def test_desktop_env_only_passes_minimal_allowlisted_vars(self):
+        import computer_runtime as cr
+
+        comp = cr.MiniComputer(data_dir=Path("/tmp/test-mini-data"))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PATH": "/usr/bin:/bin",
+                "HOME": "/home/tester",
+                "LANG": "en_US.UTF-8",
+                "OPENAI_API_KEY": "sk-secret-must-not-leak",
+                "HERMES_SECRET_TOKEN": "top-secret",
+            },
+            clear=True,
+        ):
+            env = comp._desktop_env()
+        self.assertEqual(env["PATH"], "/usr/bin:/bin")
+        self.assertEqual(env["HOME"], "/home/tester")
+        self.assertEqual(env["LANG"], "en_US.UTF-8")
+        self.assertEqual(env["DISPLAY"], comp.display)
+        self.assertEqual(env["XAUTHORITY"], str(comp.xauth_path))
+        self.assertEqual(env["XDG_CONFIG_HOME"], str(comp.xdg_dir))
+        self.assertEqual(env["XDG_CACHE_HOME"], str(comp.xdg_dir / ".cache"))
+        self.assertEqual(env["XDG_DATA_HOME"], str(comp.xdg_dir / ".local-share"))
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("HERMES_SECRET_TOKEN", env)
