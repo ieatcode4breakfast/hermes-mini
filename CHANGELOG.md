@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-12-08
+
+### Fixed
+
+- **Remote Computer profile isolation** (`computer_runtime.py`, `tests/test_computer.py`): resolve the active Hermes home per call through `hermes_constants.get_hermes_home()` (keeping `HERMES_HOME` / `~/.hermes` only as the no-Hermes fallback), so Remote Computer's browser profile, control lease, and active-viewer state always stay isolated inside the active profile's home.
+- **Minimal subprocess environment for Chrome and clipboard** (`computer_runtime.py`, `tests/test_computer.py`): pass only the required display, path, home, locale, and `XDG_*` variables when launching Chrome and `xclip`, rather than inheriting the full Hermes process environment.
+
 ## [0.5.1] — 2026-12-08
 
 ### Fixed
