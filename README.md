@@ -314,7 +314,8 @@ there is no reply to show.
   Chrome browser on Linux, with take-over, hand-back, a trackpad, clipboard, Back button, 25-second
   keepalive, and 30-minute idle sleep. While the agent is actively using desktop or browser tools,
   a compact borderless watch-only preview also appears inline inside the active activity card—tap it
-  to open the full viewer.
+  to open the full viewer. When the latest reply used Remote Computer, a compact "Remote Computer
+  was used" bar with an Open button also appears beneath that reply until the next message.
 
 ## Optional features and how they degrade
 

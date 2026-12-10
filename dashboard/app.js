@@ -17,6 +17,7 @@ import { createSchedules, mentionText } from "./schedules.js";
 import { createInbox } from "./inbox.js";
 import { createBookmarks } from "./bookmarks.js";
 import { createActivity } from "./activity.js";
+import { isComputerToolCall } from "./activity.js";
 import { createSearch } from "./search.js";
 import { showToast, openPopover, closePopover, reopenPopover, showPersistentToast } from "./toast.js";
 import * as identityApi from "./identity.js";
@@ -172,6 +173,7 @@ const state = {
   resettingMain: false, // a main-chat reset is between its confirmation and its finish
   composerLocked: false, // a reset deleted the old main but no replacement is attached: keep the composer disabled
   stoppedByUser: false, // true when the user pressed Stop on the current turn
+  turnUsedComputer: false, // true when the current live turn invoked Remote Computer
 };
 
 // A draft model pick is guarded before the first send creates the chat.
@@ -479,6 +481,7 @@ function clearLog({ keepDictation = false } = {}) {
     state.turn = null;
   }
   connCards.clear();
+  state.turnUsedComputer = false;
   if (typeof activity !== "undefined") activity.clearLogState();
   els.log.replaceChildren(emptyState);
 }
@@ -784,15 +787,40 @@ function expandMerged(messages) {
   return out;
 }
 
+function messageHasComputerToolCall(message) {
+  if (!message || typeof message !== "object") return false;
+  if (message.role === "tool") {
+    return isComputerToolCall(message.tool_name || message.name, {});
+  }
+  let calls = message.tool_calls;
+  if (typeof calls === "string" && calls.trim()) {
+    try { calls = JSON.parse(calls); } catch { calls = null; }
+  }
+  if (!Array.isArray(calls)) return false;
+  for (const call of calls) {
+    if (!call || typeof call !== "object") continue;
+    const fn = call.function && typeof call.function === "object" ? call.function : null;
+    const name = fn ? fn.name : call.name;
+    let args = fn ? fn.arguments : (call.arguments ?? call.args);
+    if (typeof args === "string" && args.trim()) {
+      try { args = JSON.parse(args); } catch { args = {}; }
+    }
+    if (isComputerToolCall(name, args && typeof args === "object" ? args : {})) return true;
+  }
+  return false;
+}
+
 function chatEntries(messages, { notices = false } = {}) {
   const LEADING_SYSTEM_NOTICE = /^(?:\[System:[^\n]*\]\s*\n\s*\n+)+/;
   const INTERNAL_USER_NOTICE = /^(?:\[System:|\[IMPORTANT:\s*(?:Background process\b|\d+\s+background process(?:es)?\b|\d+\s+background subagent\b|MCP servers have been reloaded\b)|\[Background process \S+ (?:heartbeat #\d+ |finished\b)|\[Your active task list was preserved across context compression\]|\[(?:PRIOR )?CONTEXT\b)/;
   const entries = [];
   const expanded = expandMerged(messages);
   let seenAssistantInTurn = false;
+  let turnUsedComputer = false;
   for (let idx = 0; idx < expanded.length; idx += 1) {
     const message = expanded[idx];
     if (message.role === "tool") {
+      if (typeof messageHasComputerToolCall === "function" && messageHasComputerToolCall(message)) turnUsedComputer = true;
       const clarify = clarifyHistoryItems(message);
       if (clarify) entries.push({ message, text: "", images: [], files: [], kind: "clarify", clarify });
       continue;
@@ -856,14 +884,20 @@ function chatEntries(messages, { notices = false } = {}) {
     }
     text = text.trim();
     if (skill) {
+      seenAssistantInTurn = false;
+      turnUsedComputer = false;
       const info = { names: skill.names, text };
       entries.push({ message, text: skillLabel(info), images, files, skill: info });
       continue;
+    }
+    if (message.role === "assistant" && typeof messageHasComputerToolCall === "function" && messageHasComputerToolCall(message)) {
+      turnUsedComputer = true;
     }
     if (!text && !images.length && !files.length) continue; // empty assistant tool-call stubs and similar
     if (message.role === "assistant" && isSilenceMarker(text)) continue;
     if (message.role === "user") {
       seenAssistantInTurn = false;
+      turnUsedComputer = false;
     } else if (message.role === "assistant") {
       const nextMsg = expanded[idx + 1];
       const hasTools = Boolean(
@@ -885,7 +919,7 @@ function chatEntries(messages, { notices = false } = {}) {
       }
       continue;
     }
-    entries.push({ message, text, images, files });
+    entries.push({ message, text, images, files, usedComputer: message.role === "assistant" && turnUsedComputer });
   }
   return entries;
 }
@@ -1811,7 +1845,10 @@ function finishAttach(openRequests, running, pendingConnection = null, inflight 
   state.stream = null;
   if (running) seedInflight(inflight);
   if (running) touchTurn();
-  if (running) activity.restoreLiveTree({ sid: state.storedId, insertBefore: state.turn ? state.turn.row : null });
+  if (running) {
+    activity.restoreLiveTree({ sid: state.storedId, insertBefore: state.turn ? state.turn.row : null });
+    if (activity.hasComputerActivity?.()) state.turnUsedComputer = true;
+  }
   if (running && state.turn) paintTurn(state.turn);
   state.composerLocked = false;
   state.ready = true;
@@ -2152,6 +2189,7 @@ function renderHistoryEntries(messages, { isOldestPage = false } = {}) {
       images,
       files,
       skill,
+      usedComputer: Boolean(entry.usedComputer),
     };
     if (message.role === "user") addUserBubble(text, [], false, meta);
     else if (kind === "job") addJobBubble(text, meta);
@@ -2413,6 +2451,7 @@ async function loadOlder() {
       const frag = document.createDocumentFragment();
       for (const node of added) frag.append(node);
       els.log.insertBefore(frag, emptyState.nextSibling);
+      syncLatestComputerCue();
       els.log.scrollTop = prevTop + (els.log.scrollHeight - prevHeight);
       if (added.length) setEmptyState(false);
       return true;
@@ -2438,6 +2477,7 @@ async function loadOlder() {
     for (const node of rebuilt) frag.append(node);
     els.log.insertBefore(frag, emptyState.nextSibling);
     for (const node of existingHistory) node.remove();
+    syncLatestComputerCue();
     if (editingRowId && state.editing) {
       const match = rebuilt.find((node) => node.hermesMiniMsg?.rowId === editingRowId);
       if (match) {
@@ -2841,6 +2881,7 @@ function addUserBubble(text, attachments, animateIn = false, meta = {}) {
   row.classList.toggle("msg-in", animateIn && !fly); // entrance animation for a message sent just now (style.css)
   setEmptyState(false, { fly });
   els.log.append(row);
+  syncLatestComputerCue();
   const bubble = row.querySelector(".bubble");
   if (bubble) fitLongBubble(bubble);
   return bubble;
@@ -2988,6 +3029,7 @@ function addAssistantBubble(text, meta = {}) {
   addMessageActions(row);
   setEmptyState(false);
   els.log.append(row);
+  syncLatestComputerCue();
   watchInboxRow(row); // read by seeing it in chat (Inbox, the person, 8 Nov 2026)
   attachMedia(bubble, text);
   return bubble;
@@ -3008,8 +3050,47 @@ const ICON_UNREAD = `<svg ${ICON_ATTRS}><rect x="3" y="5" width="18" height="14"
 const ICON_READ = `<svg ${ICON_ATTRS}><path d="M21.2 8.4c.5.38.8.97.8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10a2 2 0 0 1 .8-1.6l8-5.2a2 2 0 0 1 2.4 0l8 5.2z"/><path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10"/></svg>`;
 const ICON_BOOKMARK = `<svg ${ICON_ATTRS}><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>`;
 const ICON_BOOKMARKED = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>`;
+const ICON_COMPUTER = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>`;
 const nowSec = () => Date.now() / 1000;
 let shownBusy = false; // the streaming state the action buttons were last synced to
+let computerAvailable = true;
+
+function openRemoteComputerFromCue() {
+  if (!botScreen.ready) {
+    void ensureBotScreen().then(() => botScreen.open()).catch(() => {});
+    return;
+  }
+  void botScreen.open();
+}
+
+// Show a compact Remote Computer cue only on the latest finished assistant message when that turn used it.
+function syncLatestComputerCue() {
+  const rows = chatRows();
+  const latest = rows.length ? rows[rows.length - 1] : null;
+  const eligible = Boolean(
+    computerAvailable
+    && latest
+    && latest.classList.contains("assistant")
+    && !latest.hidden
+    && latest.hermesMiniMsg?.usedComputer
+    && latest.querySelector(":scope > .msg-actions")
+  );
+  const targetRow = eligible ? latest : null;
+  for (const cue of els.log.querySelectorAll(".computer-used-cue")) {
+    if (cue.parentElement !== targetRow) cue.remove();
+  }
+  if (!targetRow || targetRow.querySelector(":scope > .computer-used-cue")) return;
+  const cue = el("div", "computer-used-cue");
+  const label = el("span", "computer-used-text");
+  label.innerHTML = `${ICON_COMPUTER}<span>Remote Computer was used</span>`;
+  const btn = el("button", "computer-used-btn", "Open");
+  btn.type = "button";
+  btn.addEventListener("click", openRemoteComputerFromCue);
+  cue.append(label, btn);
+  const actions = targetRow.querySelector(":scope > .msg-actions");
+  if (actions) targetRow.insertBefore(cue, actions);
+  else targetRow.append(cue);
+}
 
 function messageRecord(role, text, meta, hasAttachments) {
   return {
@@ -3019,6 +3100,7 @@ function messageRecord(role, text, meta, hasAttachments) {
     aliasRowIds: Array.isArray(meta.aliasRowIds) && meta.aliasRowIds.length ? meta.aliasRowIds : null,
     ts: meta.ts !== undefined ? meta.ts : nowSec(),
     attached: Boolean(hasAttachments || meta.attached),
+    usedComputer: Boolean(meta.usedComputer),
     markedUnread: false,
     bookmarked: false,
   };
@@ -3825,6 +3907,7 @@ function removeFrom(row) {
     node.remove();
     node = next;
   }
+  syncLatestComputerCue();
 }
 
 // Branch: a new chat with the conversation through this reply. session.branch copies the first `count` rows of the
@@ -5382,6 +5465,7 @@ function startStreamingReveal(turn, fullText) {
     row.hermesMiniMsg.text = fullText;
     attachMedia(bubble, fullText);
     if (!row.querySelector(":scope > .msg-actions")) addMessageActions(row);
+    syncLatestComputerCue();
     keepReplyTopVisible();
     if (immediate) {
       unwrapWords();
@@ -5447,9 +5531,11 @@ function finishTurn() {
     }
     if (turn.text) {
       turn.row.hermesMiniMsg.text = turn.text;
+      if (state.turnUsedComputer) turn.row.hermesMiniMsg.usedComputer = true;
       if (!streamingReveal) {
         attachMedia(turn.bubble, turn.text);
         if (!turn.row.querySelector(":scope > .msg-actions")) addMessageActions(turn.row);
+        syncLatestComputerCue();
       }
       if (activity.hasPendingAnchor()) {
         activity.attachBubbleAnchor({ rowEl: turn.row, text: turn.text, rowId: turn.row.hermesMiniMsg.rowId });
@@ -5467,6 +5553,7 @@ function finishTurn() {
     }
   }
   state.stoppedByUser = false;
+  state.turnUsedComputer = false;
   state.turn = null;
   updateComposer();
   // A reply that finished on screen is read. One that finished while the app was in the background is not: the page
@@ -5708,6 +5795,7 @@ function onEvent(event) {
       state.streaming = true;
       state.sealedSegment = "";
       state.stoppedByUser = false;
+      state.turnUsedComputer = false;
       state.expectSteerAck = false;
       activity.startTurn(payload.turn_id || null);
       const n = state.narration;
@@ -5904,6 +5992,7 @@ function onEvent(event) {
         turnId: state.stream?.turnId || null,
         label,
       });
+      if (isComputerToolCall(payload.name, payload.args)) state.turnUsedComputer = true;
       activity.onToolStart(payload.name, payload.args, label, payload);
       if (state.turn) paintTurn(state.turn);
       touchTurn();
@@ -5914,6 +6003,7 @@ function onEvent(event) {
       // Hermes drains pending steers at the end of a tool batch; steers sent after the last tool.complete roll over
       // to the next turn and keep hermesMiniSteer=true so showRemoteUserMessage moves them below the finished reply.
       for (const node of chatRows()) if (node.hermesMiniSteer) node.hermesMiniSteer = false;
+      if (isComputerToolCall(payload.name, payload.args)) state.turnUsedComputer = true;
       activity.onToolComplete(payload.name, payload.args, payload.summary || "", payload);
       touchTurn();
       break;
@@ -9266,6 +9356,7 @@ document.addEventListener("hermes-mini-capabilities", (event) => {
   const detail = event && event.detail ? event.detail : {};
   if (detail.push === false && pushBtn) pushBtn.hidden = true;
   if (detail.computer === false && els.screenBtn) els.screenBtn.hidden = true;
+  if (detail.computer === false) { computerAvailable = false; syncLatestComputerCue(); }
   if (detail.dictation === false && els.micBtn && isDictationSupported()) els.micBtn.hidden = true;
 });
 

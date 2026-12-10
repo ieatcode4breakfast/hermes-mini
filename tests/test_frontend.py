@@ -4766,5 +4766,61 @@ class CanonicalLocalSourceRegressionTest(unittest.TestCase):
         self.assertIn(".tray .file-chip .x {", css)
         self.assertIn("position: static;", css)
 
+    def test_latest_message_remote_computer_cue(self):
+        app_js = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        act_js = (DASHBOARD / "activity.js").read_text(encoding="utf-8")
+        css = (DASHBOARD / "style.css").read_text(encoding="utf-8")
+
+        self.assertIn("hasComputerActivity: () => Boolean(active && active.hasComputerActivity)", act_js)
+        self.assertIn("function messageHasComputerToolCall(message)", app_js)
+        self.assertIn("function syncLatestComputerCue()", app_js)
+        self.assertIn('el("button", "computer-used-btn", "Open")', app_js)
+        self.assertIn("Remote Computer was used", app_js)
+        self.assertIn(".computer-used-cue {", css)
+        self.assertIn(".computer-used-btn {", css)
+        self.assertIn("if (skill) {\n      seenAssistantInTurn = false;\n      turnUsedComputer = false;", app_js)
+        self.assertEqual(app_js.count("els.log.insertBefore(frag, emptyState.nextSibling);"), 2)
+        self.assertIn("els.log.insertBefore(frag, emptyState.nextSibling);\n      syncLatestComputerCue();", app_js)
+        self.assertIn("for (const node of existingHistory) node.remove();\n    syncLatestComputerCue();", app_js)
+
+        # Exercise messageHasComputerToolCall with real Node execution against activity.js's isComputerToolCall.
+        fn_start = app_js.index("function messageHasComputerToolCall(message)")
+        fn_end = app_js.index("\nfunction chatEntries(", fn_start)
+        fn_code = app_js[fn_start:fn_end]
+
+        act_fn_start = act_js.index("const COMPUTER_TERMINAL_RE =")
+        act_fn_end = act_js.index("\nexport function normalizeMatch(", act_fn_start)
+        act_fn_code = act_js[act_fn_start:act_fn_end].replace("export function ", "function ")
+
+        script = (
+            "const assert = require('assert');\n"
+            + act_fn_code + "\n"
+            + fn_code + "\n"
+            + """
+            assert.equal(messageHasComputerToolCall({
+              role: "assistant",
+              tool_calls: JSON.stringify([{ function: { name: "terminal", arguments: JSON.stringify({ command: "node browser_cli.mjs open https://example.com" }) } }]),
+            }), true);
+            assert.equal(messageHasComputerToolCall({
+              role: "assistant",
+              tool_calls: [{ name: "computer_use", args: { action: "screenshot" } }],
+            }), true);
+            assert.equal(messageHasComputerToolCall({
+              role: "tool",
+              tool_name: "computer_use",
+            }), true);
+            assert.equal(messageHasComputerToolCall({
+              role: "assistant",
+              tool_calls: JSON.stringify([{ function: { name: "terminal", arguments: JSON.stringify({ command: "ls -la" }) } }]),
+            }), false);
+            assert.equal(messageHasComputerToolCall({
+              role: "assistant",
+              tool_calls: JSON.stringify([{ function: { name: "web_search", arguments: JSON.stringify({ query: "weather" }) } }]),
+            }), false);
+            """
+        )
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
 if __name__ == "__main__":
     unittest.main()

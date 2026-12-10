@@ -1827,6 +1827,7 @@ export function createActivity(deps = {}) {
     onVisibilityChange,
     deleteSession,
     pruneSessionFrom,
+    hasComputerActivity: () => Boolean(active && active.hasComputerActivity),
     hideInlineComputer: () => teardownInlineComputer(active, { clearActivity: false }),
     resumeInlineComputer: () => ensureInlineComputerMount(active),
     _debugActive: () => active,

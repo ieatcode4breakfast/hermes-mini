@@ -490,6 +490,27 @@ input, textarea, select { font-family: inherit; }
 /* Action row under a message: icon buttons (Copy, Edit or Branch, Mark unread, and Bookmark) and the time. Both layouts always keep the
    row's 28px height and 2px gap, so nothing moves when the icons appear. The time is always visible; on a mouse layout
    the icons fade in on hover or keyboard focus, and on a touch layout a tap on the message reveals them (app.js). */
+.computer-used-cue {
+  display: inline-flex; flex-wrap: wrap; align-items: center; align-self: flex-start; gap: 8px; max-width: 100%;
+  margin-top: 8px; padding: 6px 8px 6px 10px; border-radius: 12px;
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+}
+.computer-used-text {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12.5px; line-height: 1.2; color: var(--muted);
+}
+.computer-used-text svg { flex: none; opacity: 0.85; }
+.computer-used-btn {
+  appearance: none; -webkit-appearance: none; border: 0; border-radius: 8px;
+  padding: 5px 10px; font: inherit; font-size: 12.5px; font-weight: 600; line-height: 1.2;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent);
+  cursor: pointer; white-space: nowrap;
+}
+:where(:root[data-input="mouse"]) .computer-used-btn:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.computer-used-btn:active { transform: scale(0.97); }
+.computer-used-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .msg-actions { display: flex; align-items: center; gap: 2px; min-height: 28px; margin-top: 2px; }
 .msg.user .msg-actions { justify-content: flex-end; }
 .msg.assistant .msg-actions { justify-content: flex-start; margin-left: -6px; }
