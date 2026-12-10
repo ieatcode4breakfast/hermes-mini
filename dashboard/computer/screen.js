@@ -238,6 +238,11 @@ export function createBotScreen(deps) {
   let networkRetries = 0;
   let retryTimer = null;
   let pasteTimer = null;
+  let lastSentCutText = "";
+  let lastSentCutAt = 0;
+  let lastReceivedCutText = "";
+  let lastReceivedCutAt = 0;
+  let pendingRemoteCopy = "";
   let prevFocus = null;
   let slideAnim = null; // the running slide-out, so a quick reopen can cancel it
   let closeBack = null;
@@ -421,6 +426,8 @@ export function createBotScreen(deps) {
   function sendPaste(text) {
     const value = String(text || "").slice(0, MAX_PASTE_CUT_TEXT);
     if (!value || !rfb || !iHold()) return;
+    lastSentCutText = value;
+    lastSentCutAt = Date.now();
     try {
       rfb.clipboardPasteFrom(value);
     } catch {
@@ -977,6 +984,23 @@ export function createBotScreen(deps) {
         setPhase("live");
         applyViewport();
         settleFloat(); // the first frames refit the canvas; keep the floating row on the picture's edges
+      });
+      client.addEventListener("clipboard", (event) => {
+        if (!openFlag || seq !== attachSeq || !iHold()) return;
+        const text = String(event && event.detail && event.detail.text || "");
+        if (!text) return;
+        if (Date.now() - lastSentCutAt < 5000 && normCut(text) === normCut(lastSentCutText)) return;
+        lastReceivedCutText = text;
+        lastReceivedCutAt = Date.now();
+        pendingRemoteCopy = "";
+        void writeLocalClipboard(text).then((ok) => {
+          if (ok) {
+            showToast("Copied");
+          } else {
+            pendingRemoteCopy = text;
+            showToast("Tap Copy to save");
+          }
+        });
       });
       client.addEventListener("disconnect", (event) => {
         if (!openFlag || seq !== attachSeq) return;
@@ -1663,8 +1687,8 @@ export function createBotScreen(deps) {
   // ---------- clipboard ----------
   // Paste: your clipboard goes to the remote computer, then Ctrl+V is pressed there. Text rides RFB cut text
   // (sendPaste); images ride the plugin route, which puts them on the remote's CLIPBOARD selection (PNG when Pillow
-  // can convert, else the uploaded type). Copy: her clipboard comes from the plugin route (the RFB stream never
-  // carries it: Hermes runs Xvnc with -SendCutText=0) and lands on yours. Both need control: pressed while watching,
+  // can convert, else the uploaded type). Copy: explicit copies ride the RFB stream (Xvnc runs with -SendCutText=1 -SendPrimary=0) and the Copy button
+  // reads the plugin route as a fallback. Both need control: pressed while watching,
   // they take it first, then run (the server checks the same lease).
   const CLIPBOARD_URL = `${PREFIX}/api/plugins/hermes-mini/computer/clipboard`;
   const CLIPBOARD_IMAGE_URL = `${CLIPBOARD_URL}-image`;
@@ -1787,24 +1811,72 @@ export function createBotScreen(deps) {
     return text || "";
   }
 
-  // The Copy button takes what is highlighted on the desktop (highlighting alone never fills the clipboard on Linux),
-  // falling back to the clipboard when nothing is highlighted. Ctrl/Cmd+C reads the clipboard the remote just filled.
+  function normCut(text) {
+    return String(text || "").replace(/\r\n/g, "\n");
+  }
+
+  async function writeLocalClipboard(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      /* fall through to selection-based copy */
+    }
+    try {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;height:1px;width:1px";
+      document.body.append(area);
+      area.select();
+      area.setSelectionRange(0, text.length);
+      const ok = document.execCommand("copy");
+      area.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  // The Copy button checks the remote clipboard first, falling back to highlighted text when empty.
+  // If a prior background sync was blocked by the browser, tapping Copy writes the cached text immediately.
   async function copyFromDesktop(options = {}) {
     const { quiet = false, selection = false } = options;
     if (!rfb) return;
+    if (selection && pendingRemoteCopy) {
+      const cached = pendingRemoteCopy;
+      pendingRemoteCopy = "";
+      const ok = await writeLocalClipboard(cached);
+      if (ok) {
+        showToast("Copied");
+        return;
+      }
+      pendingRemoteCopy = cached;
+      showToast("Tap Copy to save");
+      return;
+    }
     // Pressing Copy while watching takes control first, then copies; the server checks the lease.
     if (!iHold()) {
       autoTakeOver(() => void copyFromDesktop(options));
       return;
     }
     try {
-      let text = selection ? await readDesktop("primary") : "";
-      if (!text) text = await readDesktop("clipboard");
+      let text = await readDesktop("clipboard");
+      if (!text && selection) text = await readDesktop("primary");
       if (!text) return;
-      await navigator.clipboard.writeText(text);
-      showToast("Copied");
+      if (quiet && Date.now() - lastReceivedCutAt < 1500 && normCut(text) === normCut(lastReceivedCutText)) return;
+      const ok = await writeLocalClipboard(text);
+      if (ok) {
+        pendingRemoteCopy = "";
+        showToast("Copied");
+      } else {
+        pendingRemoteCopy = text;
+        showToast("Tap Copy to save");
+      }
     } catch {
-      // the route refused (not in control) or the browser blocked the write: no toast
+      // the route refused (not in control): no toast
     }
   }
 
