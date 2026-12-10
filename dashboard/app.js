@@ -2028,8 +2028,8 @@ async function deleteSessionFenced(id) {
 
 // Deleting the chat on screen moves the view to the home thread.
 async function deleteSession(item) {
-  await deleteSessionFenced(item.id);
   if (item.id === state.viewedId) await switchSession(state.homeId);
+  await deleteSessionFenced(item.id);
 }
 
 // Resets the main chat: after the drawer's confirmation, verify this device still points at the server's recorded

@@ -194,6 +194,7 @@ export function createDrawer(deps) {
     home: null, // the home row when it is not among the loaded pages
     loading: false,
     loadingMore: false,
+    pendingDeletes: new Set(),
     error: false,
     seq: 0, // bumped by every fetch so stale replies are dropped
     rename: null, // { item, draft, error, busy, prevFocus } while the rename dialog is open
@@ -545,7 +546,7 @@ export function createDrawer(deps) {
       const seen = new Set();
       st.rows = [];
       for (const item of raws.map(normalize)) {
-        if (!isListed(item, home, st.appChats, viewedId()) || item.archived || seen.has(item.id)) continue;
+        if (st.pendingDeletes.has(item.id) || !isListed(item, home, st.appChats, viewedId()) || item.archived || seen.has(item.id)) continue;
         seen.add(item.id);
         st.rows.push(item);
       }
@@ -560,7 +561,7 @@ export function createDrawer(deps) {
         st.total = Number(more && more.total) || st.next;
         st.exhausted = !moreRaws.length || moreRaws.length < PAGE_SIZE;
         for (const item of moreRaws.map(normalize)) {
-          if (!isListed(item, home, st.appChats, viewedId()) || item.archived || seen.has(item.id)) continue;
+          if (st.pendingDeletes.has(item.id) || !isListed(item, home, st.appChats, viewedId()) || item.archived || seen.has(item.id)) continue;
           seen.add(item.id);
           st.rows.push(item);
         }
@@ -605,7 +606,7 @@ export function createDrawer(deps) {
         }
         st.next += Math.min(raws.length, PAGE_SIZE);
         for (const item of raws.map(normalize)) {
-          if (!isListed(item, home, st.appChats, viewedId()) || item.archived || seen.has(item.id)) continue;
+          if (st.pendingDeletes.has(item.id) || !isListed(item, home, st.appChats, viewedId()) || item.archived || seen.has(item.id)) continue;
           seen.add(item.id);
           st.rows.push(item);
           added += 1;
@@ -1167,10 +1168,10 @@ export function createDrawer(deps) {
     }
   }
 
-  // Permanently deletes a chat after confirmation. Only the row is removed from the list (no page reload). A refusal
-  // from the server leaves the row in place and says why in the note above the list.
+  // Optimistically deletes a chat upon confirmation. If the server refuses, restores the row at its previous slot
+  // and surfaces the error toast.
   async function remove(item) {
-    if (isForeignItem(item)) return;
+    if (isForeignItem(item) || st.pendingDeletes.has(item.id)) return;
     const proceed = await confirmDialog({
       title: "Delete chat?",
       message: "This can't be undone.",
@@ -1178,18 +1179,29 @@ export function createDrawer(deps) {
       danger: true,
     });
     if (!proceed) return;
+    const prevIndex = st.rows.findIndex((row) => row.id === item.id);
+    const wasLoaded = prevIndex >= 0;
+    st.pendingDeletes.add(item.id);
+    if (wasLoaded) {
+      st.rows = st.rows.filter((row) => row.id !== item.id);
+      st.total = Math.max(0, st.total - 1);
+      st.next = Math.max(0, st.next - 1);
+      render({ keepScroll: true });
+    }
     try {
       await deps.delete(item);
     } catch (error) {
+      st.pendingDeletes.delete(item.id);
+      if (wasLoaded && !st.rows.some((row) => row.id === item.id)) {
+        st.rows.splice(Math.min(prevIndex, st.rows.length), 0, item);
+        st.total += 1;
+        st.next += 1;
+        render({ keepScroll: true });
+      }
       reportError("Couldn’t delete this chat.", error);
       return;
     }
-    // The server's listing shifts up by one only when the row was among the pages already loaded.
-    const wasLoaded = st.rows.some((row) => row.id === item.id);
-    st.rows = st.rows.filter((row) => row.id !== item.id);
-    st.total = Math.max(0, st.total - 1);
-    if (wasLoaded) st.next = Math.max(0, st.next - 1);
-    render({ keepScroll: true });
+    st.pendingDeletes.delete(item.id);
   }
 
   // Pins or unpins a chat (the server call is deps.pin). The list updates in place, with no fetch: the row moves into or
