@@ -15,11 +15,11 @@ const CLOCK_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" 
 const CACHE_MS = 60_000;
 const MAX_PER_GROUP = 40;
 
-// The "/word" the caret is in, or null: a slash at the start of the text or after whitespace, then no whitespace or
-// slash up to the caret. "/usr/lo" is a path, not a query.
+// The "/word" or "@word" the caret is in, or null: "/" or "@" at the start of the text or after whitespace, then no
+// whitespace, slash or "@" up to the caret. "/usr/lo" and "name@example.com" are not queries.
 export function slashQuery(value, caret) {
   const before = String(value || "").slice(0, caret);
-  const m = /(?:^|\s)\/([^\s/]*)$/.exec(before);
+  const m = /(?:^|\s)[/@]([^\s/@]*)$/.exec(before);
   if (!m) return null;
   return { start: caret - m[1].length - 1, query: m[1] };
 }

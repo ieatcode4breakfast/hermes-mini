@@ -63,6 +63,14 @@ assert.equal(q('plain'), null);
 assert.equal(q(''), null);
 // A pill's padding spaces count as whitespace: a slash right after a pill starts a query.
 assert.deepEqual(q('   x  /a'), { start: 6, query: 'a' });
+assert.deepEqual(q('@'), { start: 0, query: '' });
+assert.deepEqual(q('@hum'), { start: 0, query: 'hum' });
+assert.deepEqual(q('use @hum'), { start: 4, query: 'hum' });
+assert.deepEqual(q('a\n@sch'), { start: 2, query: 'sch' });
+assert.deepEqual(q('@human', 3), { start: 0, query: 'hu' });
+assert.equal(q('name@example.com'), null);
+assert.equal(q('@foo@bar'), null);
+assert.deepEqual(q('   x  @a'), { start: 6, query: 'a' });
 '''
         run = run_node(script, None)
         self.assertEqual(run.returncode, 0, run.stderr)
