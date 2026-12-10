@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.4] — 2026-12-10
+
+### Added
+
+- **`@` trigger for skills and schedules picker** (`dashboard/slash.js`, `dashboard/sw.js`, `tests/test_slash.py`): typing `@` at the start of a message or after whitespace opens the same skills-and-schedules picker as `/` and inserts the same inline pill, while ignoring email addresses and file paths.
+
+### Fixed
+
+- **Remote Computer clipboard sync and Copy button** (`computer_runtime.py`, `dashboard/computer/screen.js`, `dashboard/sw.js`): enables `SendCutText=1` (with `SendPrimary=0`) on `Xvnc` and listens for incoming clipboard events in the viewer while the user holds control, so right-click → Copy, Ctrl+C / Cmd+C, and website Copy buttons inside Remote Computer sync directly to your device clipboard; suppresses paste-back echoes; checks copied clipboard text before highlighted text on the Copy button; and adds a selection-copy fallback plus tap-to-save caching if a browser blocks background clipboard writes.
+
 ## [0.5.3] — 2026-12-10
 
 ### Added

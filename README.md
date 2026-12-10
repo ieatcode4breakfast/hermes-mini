@@ -237,7 +237,7 @@ there is no reply to show.
   running now says so, and a failed last run says "Last run didn't finish". Each row's ⋮ menu pauses,
   resumes or deletes the job through Hermes' own routes, or adds it to the message being written as an
   inline pill, which reaches the agent as `[Schedule: <name> · job <id>]`.
-- **Skills and schedules with "/"**: typing `/` at the start of a word in the message box lists the agent's skills
+- **Skills and schedules with "/" or "@"**: typing `/` or `@` at the start of a word in the message box lists the agent's skills
   (bolt icon) and schedules (clock icon) above it; typing on narrows the list. A pick goes into the message as the same
   inline pill with a trailing space ready for typing. A message with skills is sent through Hermes's own skill command
   (`command.dispatch`), so each skill's instructions load with your words, up to five at once; skills placed
@@ -311,7 +311,7 @@ there is no reply to show.
 - **Scheduled job results**: Hermes cron output can be posted into the main chat or a chosen side
   chat, with a push.
 - **Remote Computer** (optional): a phone-friendly live view of a self-contained, opt-in virtual
-  Chrome browser on Linux, with take-over, hand-back, a trackpad, clipboard, Back button, 25-second
+  Chrome browser on Linux, with take-over, hand-back, a trackpad, automatic clipboard sync for explicit copies (with a Copy button and tap-to-save fallback), Back button, 25-second
   keepalive, and 30-minute idle sleep. While the agent is actively using desktop or browser tools,
   a compact borderless watch-only preview also appears inline inside the active activity card—tap it
   to open the full viewer. When the latest reply used Remote Computer, a compact "Remote Computer
