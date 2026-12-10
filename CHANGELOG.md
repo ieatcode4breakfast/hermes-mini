@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-12-10
+
+### Added
+
+- **Latest-reply Remote Computer bar** (`dashboard/app.js`, `dashboard/activity.js`, `dashboard/style.css`, `dashboard/sw.js`, `tests/test_frontend.py`): when the latest finished assistant reply used Remote Computer, a compact borderless "Remote Computer was used" bar with an **Open** button appears beneath that reply to pull up the Remote Computer viewer directly. Works both live and across history reloads (including older-page prepends and cross-page reorders), clears automatically on the next message or non-computer reply, resets cleanly on skill messages, and stays hidden where Remote Computer is unavailable.
+
 ## [0.5.2] — 2026-12-08
 
 ### Fixed
