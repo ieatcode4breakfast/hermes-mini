@@ -8709,6 +8709,19 @@ async function computerRpc(method, params = {}) {
 function botScreenDeps() {
   return {
     rpc: computerRpc,
+    // Hermes v1 Webapp requires a single-use scoped plugin WS ticket on the subprotocol header;
+    // older gateways and the legacy standalone dashboard return 404 and fall back cleanly.
+    mintPluginSocketTicket: async (pluginName) => {
+      try {
+        const res = await api(`/api/webapp/socket-ticket?socket=plugin&plugin=${encodeURIComponent(pluginName)}`, {
+          method: "POST",
+        });
+        return typeof res?.ticket === "string" && res.ticket ? res.ticket : null;
+      } catch (err) {
+        if (err instanceof AuthRedirect) throw err;
+        return null;
+      }
+    },
     standalone: STANDALONE_COMPUTER,
     isDocked: () => (STANDALONE_COMPUTER ? false : isDocked()),
     agentName: AGENT,

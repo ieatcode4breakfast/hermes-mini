@@ -50,6 +50,12 @@ function displayUrl(ticket, path) {
   return url.toString();
 }
 
+function pluginNameFromPath(path) {
+  const raw = String(path || "/api/plugins/hermes-mini/computer/ws");
+  const match = raw.match(/^\/?api\/plugins\/([^/?#]+)\//);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
 function isDisplayUnavailable(error) {
   const record = error && typeof error === "object" ? error : {};
   if (record.code === -32601 || (record.data && record.data.code === "method_not_found")) return true;
@@ -931,7 +937,20 @@ export function createBotScreen(deps) {
       viewer = { id: observe.viewer_id, hash, epoch };
       syncLeaseInput();
 
-      const ws = new WebSocket(displayUrl(observe.ticket, observe.path));
+      let protocols;
+      const pluginName = pluginNameFromPath(observe.path);
+      if (pluginName && typeof deps.mintPluginSocketTicket === "function") {
+        const pluginTicket = await deps.mintPluginSocketTicket(pluginName);
+        if (!openFlag || thisGeneration !== generation || seq !== attachSeq) return;
+        if (conn().epoch !== epoch || !rpcReady()) return;
+        if (pluginTicket) {
+          protocols = ["hermes-plugin-v1", `hermes-plugin-ticket.${pluginTicket}`];
+        }
+      }
+
+      const ws = protocols
+        ? new WebSocket(displayUrl(observe.ticket, observe.path), protocols)
+        : new WebSocket(displayUrl(observe.ticket, observe.path));
       ws.binaryType = "arraybuffer";
       socket = ws;
       let closeCode = 0;
