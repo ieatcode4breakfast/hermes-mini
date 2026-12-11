@@ -19,6 +19,12 @@ function displayUrl(ticket, path) {
   return url.toString();
 }
 
+function pluginNameFromPath(path) {
+  const raw = String(path || "/api/plugins/hermes-mini/computer/ws");
+  const match = raw.match(/^\/?api\/plugins\/([^/?#]+)\//);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
 function appBackground() {
   if (typeof getComputedStyle !== "function" || typeof document === "undefined") return "#000000";
   return getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() || "#000000";
@@ -184,8 +190,20 @@ export function createInlineStream(deps = {}) {
       containerEl.append(root);
       containerEl.hidden = false;
 
-      const wsFactory = deps.createWebSocket || ((url) => new WebSocket(url));
-      const ws = wsFactory(displayUrl(observe.ticket, observe.path));
+      let protocols;
+      const pluginName = pluginNameFromPath(observe.path);
+      if (pluginName && typeof deps.mintPluginSocketTicket === "function") {
+        const pluginTicket = await deps.mintPluginSocketTicket(pluginName);
+        if (!active || gen !== generation) return;
+        if (pluginTicket) {
+          protocols = ["hermes-plugin-v1", `hermes-plugin-ticket.${pluginTicket}`];
+        }
+      }
+
+      const wsFactory = deps.createWebSocket || ((url, protos) => (protos ? new WebSocket(url, protos) : new WebSocket(url)));
+      const ws = protocols
+        ? wsFactory(displayUrl(observe.ticket, observe.path), protocols)
+        : wsFactory(displayUrl(observe.ticket, observe.path));
       ws.binaryType = "arraybuffer";
       socket = ws;
 

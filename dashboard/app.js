@@ -8706,22 +8706,24 @@ async function computerRpc(method, params = {}) {
   throw new Error(`Unknown computer method: ${method}`);
 }
 
+// Hermes v1 Webapp requires a single-use scoped plugin WS ticket on the subprotocol header;
+// older gateways and the legacy standalone dashboard return 404 and fall back cleanly.
+async function mintPluginSocketTicket(pluginName) {
+  try {
+    const res = await api(`/api/webapp/socket-ticket?socket=plugin&plugin=${encodeURIComponent(pluginName)}`, {
+      method: "POST",
+    });
+    return typeof res?.ticket === "string" && res.ticket ? res.ticket : null;
+  } catch (err) {
+    if (err instanceof AuthRedirect) throw err;
+    return null;
+  }
+}
+
 function botScreenDeps() {
   return {
     rpc: computerRpc,
-    // Hermes v1 Webapp requires a single-use scoped plugin WS ticket on the subprotocol header;
-    // older gateways and the legacy standalone dashboard return 404 and fall back cleanly.
-    mintPluginSocketTicket: async (pluginName) => {
-      try {
-        const res = await api(`/api/webapp/socket-ticket?socket=plugin&plugin=${encodeURIComponent(pluginName)}`, {
-          method: "POST",
-        });
-        return typeof res?.ticket === "string" && res.ticket ? res.ticket : null;
-      } catch (err) {
-        if (err instanceof AuthRedirect) throw err;
-        return null;
-      }
-    },
+    mintPluginSocketTicket,
     standalone: STANDALONE_COMPUTER,
     isDocked: () => (STANDALONE_COMPUTER ? false : isDocked()),
     agentName: AGENT,
@@ -8765,6 +8767,7 @@ const inlineComputer = {
         .then(({ createInlineStream }) => {
           inlineComputer.ready = createInlineStream({
             rpc: computerRpc,
+            mintPluginSocketTicket,
             agentName: () => AGENT,
             getConnection: () => ({
               ready: true,

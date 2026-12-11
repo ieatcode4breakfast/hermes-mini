@@ -481,9 +481,11 @@ class ComputerRuntimeIsolationTest(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         app_js = (root / "dashboard/app.js").read_text(encoding="utf-8")
         screen_js = (root / "dashboard/computer/screen.js").read_text(encoding="utf-8")
+        inline_js = (root / "dashboard/computer/inline-stream.js").read_text(encoding="utf-8")
 
         self.assertIn("/api/webapp/socket-ticket?socket=plugin&plugin=", app_js)
-        self.assertIn("mintPluginSocketTicket", app_js)
-        self.assertIn("hermes-plugin-v1", screen_js)
-        self.assertIn("hermes-plugin-ticket.", screen_js)
-        self.assertIn("pluginNameFromPath", screen_js)
+        self.assertGreaterEqual(app_js.count("mintPluginSocketTicket"), 3)
+        for source in (screen_js, inline_js):
+            self.assertIn("hermes-plugin-v1", source)
+            self.assertIn("hermes-plugin-ticket.", source)
+            self.assertIn("pluginNameFromPath", source)
