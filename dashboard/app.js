@@ -8665,6 +8665,8 @@ const dockedQuery = window.matchMedia("(min-width: 1100px) and (hover: hover) an
 // chats column, a readable chat (THREE_PANE_CHAT_MIN) and the computer's minimum (PANE_W_MIN). The state is
 // dynamic: dragging the seam to enlarge the computer past the chat's minimum hides the column even on a wide
 // window, freeing its 300px for the computer. app.js toggles body.computer-three-pane and CSS follows it.
+const STANDALONE_COMPUTER = new URLSearchParams(location.search).has("computer");
+if (STANDALONE_COMPUTER) document.body.classList.add("computer-standalone");
 const isDocked = () => dockedQuery.matches;
 
 // The chats drawer (menu button, list, Pinned group, row menu) lives in drawer.js. It reads state through these
@@ -8707,7 +8709,8 @@ async function computerRpc(method, params = {}) {
 function botScreenDeps() {
   return {
     rpc: computerRpc,
-    isDocked,
+    standalone: STANDALONE_COMPUTER,
+    isDocked: () => (STANDALONE_COMPUTER ? false : isDocked()),
     agentName: AGENT,
     // While a reply is streaming, an automatic take-over would refuse the agent's very next keystroke, so
     // the viewer asks first (a toast, then the next tap goes through).
@@ -9576,18 +9579,30 @@ try {
     }
     drag.width = setChatWidth(boundary - drawerOffset());
   });
-  const end = (event) => {
-    if (!drag || event.pointerId !== drag.id) return;
+  const finish = () => {
+    if (!drag) return;
+    const { id, width } = drag;
+    drag = null;
     document.body.classList.remove("pane-resizing");
     try {
-      if (drag.width) localStorage.setItem("hermesMiniChatWidth", String(drag.width));
+      if (split.hasPointerCapture?.(id)) split.releasePointerCapture(id);
+    } catch {
+      // capture already released
+    }
+    try {
+      if (width) localStorage.setItem("hermesMiniChatWidth", String(width));
     } catch {
       // storage blocked: the width lasts for this visit
     }
-    drag = null;
+  };
+  const end = (event) => {
+    if (!drag || event.pointerId !== drag.id) return;
+    finish();
   };
   split.addEventListener("pointerup", end);
   split.addEventListener("pointercancel", end);
+  split.addEventListener("lostpointercapture", end);
+  window.addEventListener("blur", finish);
   // A double click puts the default split back.
   split.addEventListener("dblclick", () => {
     document.documentElement.style.removeProperty("--chat-w");
@@ -9629,13 +9644,15 @@ document.addEventListener("visibilitychange", () => {
     if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
     return;
   }
-  scheduleBusyPoll();
-  // Back on the page: the chat on screen is read, and the list picks up activity that arrived meanwhile.
-  if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
-  activity.onVisibilityChange();
-  refreshDrawerActivity();
-  void todo.refresh(); // to-dos may have changed on another device while the app was away
-  if (state.wsReady) void approvalUi.refresh();
+  if (!STANDALONE_COMPUTER) {
+    scheduleBusyPoll();
+    // Back on the page: the chat on screen is read, and the list picks up activity that arrived meanwhile.
+    if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
+    activity.onVisibilityChange();
+    refreshDrawerActivity();
+    void todo.refresh(); // to-dos may have changed on another device while the app was away
+    if (state.wsReady) void approvalUi.refresh();
+  }
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
     state.backoffIdx = 0;
     noteOnline();
@@ -9644,7 +9661,7 @@ document.addEventListener("visibilitychange", () => {
     // Probe the socket now instead of waiting for the next heartbeat tick.
     const ws = state.ws;
     rpc("gateway.ping", {}, PING_TIMEOUT_MS).then(
-      () => syncThread().then(refreshDockedDrawer).then(syncJobDeliveries).catch((error) => sysLine(`Could not refresh the chat: ${errorText(error)}`)),
+      () => (STANDALONE_COMPUTER ? Promise.resolve() : syncThread().then(refreshDockedDrawer).then(syncJobDeliveries).catch((error) => sysLine(`Could not refresh the chat: ${errorText(error)}`))),
       () => {
         if (ws) dropSocket(ws);
       },
@@ -9711,13 +9728,20 @@ autosize();
     return;
   }
   try {
-    await attachThread();
-    await openSessionFromHash(); // a notification may have opened this window on a specific chat
-    await receiveShared(); // Android's share sheet opened this window with something to send
-    state.backoffIdx = 0;
-    noteOnline();
-    setStatus("");
-    refreshDockedDrawer(); // the home thread may have just been adopted: the docked list needs its home row
+    if (STANDALONE_COMPUTER) {
+      state.backoffIdx = 0;
+      noteOnline();
+      setStatus("");
+      await botScreen.open();
+    } else {
+      await attachThread();
+      await openSessionFromHash(); // a notification may have opened this window on a specific chat
+      await receiveShared(); // Android's share sheet opened this window with something to send
+      state.backoffIdx = 0;
+      noteOnline();
+      setStatus("");
+      refreshDockedDrawer(); // the home thread may have just been adopted: the docked list needs its home row
+    }
   } catch (error) {
     if (error instanceof AuthRedirect) return;
     if (state.ws) dropSocket(state.ws);

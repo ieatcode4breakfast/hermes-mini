@@ -461,3 +461,14 @@ body:not(.docked) .bs-title-icon { display: none; }
 @media (hover: hover) and (pointer: fine) {
   .bs-controls #bsKeyboard { display: none; }
 }
+
+/* Standalone computer mode (?computer): center full-width title and keep monitor icon visible on mobile and desktop. */
+body.computer-standalone .bot-screen .bs-bar {
+  grid-template-columns: minmax(0, 1fr);
+}
+body.computer-standalone .bot-screen .bs-title {
+  grid-column: 1;
+}
+body.computer-standalone .bot-screen .bs-title-icon {
+  display: block;
+}

@@ -280,11 +280,13 @@ export function createBotScreen(deps) {
   const conn = () => deps.getConnection() || { ready: false, epoch: 0 };
   const rpcReady = () => Boolean(conn().ready);
   // Docked: on a wide window the computer is a right-hand pane beside a still-usable chat, not a full-screen overlay.
-  const docked = () => Boolean(deps.isDocked && deps.isDocked());
+  const standalone = Boolean(deps.standalone);
+  const docked = () => (!standalone && Boolean(deps.isDocked && deps.isDocked()));
   // The header button is the monitor glyph in the overlay; docked, CSS hides it.
   const CLOSE_X = "M6 6l12 12M18 6L6 18";
 
   function syncBackButton() {
+    if (backBtn) backBtn.hidden = standalone;
     const isDocked = docked();
     // Phones and narrow windows: the close control is the "active" monitor button in the left back slot, not the
     // same spot as the chat's right-side Computer button. Docked hides it.
@@ -1339,7 +1341,7 @@ export function createBotScreen(deps) {
     dropFrozenFrame();
     slideAnim = null;
     shell.hidden = false;
-    const enter = slide(true);
+    const enter = standalone ? null : slide(true);
     if (enter) enter.onfinish = () => scheduleFloatLayout();
     // Docked: the chat keeps working, so .app is never inert; the pane sits to its right.
     if (app) app.inert = !docked();
@@ -1349,8 +1351,10 @@ export function createBotScreen(deps) {
     syncViewport();
     renderChrome();
     startFloatWatch();
-    backBtn.focus({ preventScroll: true });
-    if (!(history.state && history.state.hermesMiniScreen === true)) history.pushState({ hermesMiniScreen: true }, "");
+    if (!standalone) {
+      backBtn.focus({ preventScroll: true });
+      if (!(history.state && history.state.hermesMiniScreen === true)) history.pushState({ hermesMiniScreen: true }, "");
+    }
     if (rpcReady()) void refreshStatus();
     else setBanner("Waiting for Hermes to reconnect…");
     return Promise.resolve();
@@ -1393,6 +1397,7 @@ export function createBotScreen(deps) {
   }
 
   function closeScreen({ viaPop = false } = {}) {
+    if (standalone) return Promise.resolve();
     if (!openFlag) return closeBack || Promise.resolve();
     openFlag = false;
     autoStartOnOpen = false;
@@ -2065,7 +2070,7 @@ export function createBotScreen(deps) {
     // While the remote canvas holds control, keys (including Tab and Escape) belong to the remote. In watch mode the
     // canvas cannot use them, so the panel keeps its focus trap and Escape closes the viewer.
     const remoteOwnsKeys = event.target === kbd || (host.contains(event.target) && iHold());
-    if (!remoteOwnsKeys && event.key === "Escape") {
+    if (!standalone && !remoteOwnsKeys && event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       closeScreen();
@@ -2084,7 +2089,7 @@ export function createBotScreen(deps) {
       resolve();
       return;
     }
-    if (openFlag && !(event.state && event.state.hermesMiniScreen === true)) closeScreen({ viaPop: true });
+    if (!standalone && openFlag && !(event.state && event.state.hermesMiniScreen === true)) closeScreen({ viaPop: true });
   });
 
   window.addEventListener("resize", () => {

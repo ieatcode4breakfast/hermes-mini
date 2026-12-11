@@ -5,7 +5,7 @@
 // correct because those files are the app. The computer viewer and its noVNC runtime are OPTIONAL_CORE:
 // each is precached on its own, and a failure there is ignored, so a desktop module that is absent can
 // never fail the app install. They are fetched on demand the first time the viewer opens anyway.
-const CACHE = "hermes-mini-v167";
+const CACHE = "hermes-mini-v168";
 const NETWORK_TIMEOUT_MS = 1200;
 const SCOPE_PATH = new URL("./", self.location.href).pathname;
 // The app is served at /dashboard-plugins/hermes-mini/ but its API lives at /api/plugins/hermes-mini/
@@ -237,7 +237,7 @@ self.addEventListener("fetch", (event) => {
         if (response.ok) cache.put(request, response.clone());
         return response;
       });
-      const fallback = () => cache.match(request).then((hit) => hit || network);
+      const fallback = () => cache.match(request, name === "index.html" ? { ignoreSearch: true } : undefined).then((hit) => hit || network);
       const timeout = new Promise((resolve) => setTimeout(resolve, NETWORK_TIMEOUT_MS)).then(fallback);
       return Promise.race([network.catch(fallback), timeout]);
     }),

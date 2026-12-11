@@ -3286,3 +3286,11 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
   .reveal-word,
   .reveal-chunk-in { animation: none; }
 }
+
+/* Standalone computer mode (?computer): hide chat shell, sidebar, tools, and resize seam completely. */
+body.computer-standalone .app,
+body.computer-standalone .drawer,
+body.computer-standalone #scrim,
+body.computer-standalone .pane-split {
+  display: none !important;
+}
