@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.5] — 2026-12-11
+
+### Changed
+
+- **Optimistic chat deletion with rollback** (`dashboard/drawer.js`, `dashboard/app.js`, `dashboard/sw.js`, `tests/test_frontend.py`): confirming a chat deletion removes the chat from the drawer immediately (and leaves the deleted chat cleanly if it was open), restores it in place with a "Delete failed" toast if the server request fails, and keeps it hidden across background drawer refreshes while deletion is in flight.
+
+### Fixed
+
+- **Non-vision photo summaries rendered as clean thumbnails** (`dashboard/app.js`, `dashboard/plugin_api.py`, `dashboard/sw.js`, `tests/test_search.py`): recognizes Hermes's non-vision auto-analyzed image summary blocks (current and older header formats, error fallbacks, multi-photo messages, and descriptions containing brackets), renders the saved photo thumbnail(s) alongside the user's caption instead of the raw vision summary, preserves paired skill pills, and strips the summary wrapper from Search previews.
+- **Self-healing Remote Computer startup and shutdown** (`computer_runtime.py`, `tests/test_computer.py`): detects and terminates orphaned Hermes Mini `Xvnc` processes matching Hermes Mini's socket path and clears stale X11 display lock/socket files (only when no live unrelated server owns the lock) before starting or after stopping the virtual display, preventing repeated `Xvnc exited unexpectedly during startup.` failures.
+
 ## [0.5.4] — 2026-12-10
 
 ### Added
