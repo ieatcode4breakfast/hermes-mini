@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.7] — 2026-12-12
+
+### Fixed
+
+- **Remote Computer WebSocket authentication on Hermes Agent v1 unified Webapp** (`dashboard/app.js`, `dashboard/computer/screen.js`, `dashboard/computer/inline-stream.js`, `dashboard/sw.js`, `tests/test_computer.py`): mints a single-use scoped plugin WebSocket ticket (`POST /api/webapp/socket-ticket?socket=plugin&plugin=hermes-mini`) and passes the `hermes-plugin-v1` / `hermes-plugin-ticket.<ticket>` subprotocols for both the full Remote Computer viewer and the inline activity-card preview, fixing `4401` disconnects on Hermes Agent v1 while falling back cleanly to bare WebSockets on pre-v1 gateways and standalone dashboards.
+
 ## [0.5.6] — 2026-12-11
 
 ### Added

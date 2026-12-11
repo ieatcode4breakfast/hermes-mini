@@ -64,7 +64,7 @@ not stored. Quoted examples and code are preserved. Other Hermes interfaces are 
 
 | | |
 |---|---|
-| Hermes Agent | **v0.23.0–v0.23.6** tested (both standalone dashboard and unified gateway Webapp modes). The plugin uses documented plugin, dashboard and state APIs. |
+| Hermes Agent | **v0.23.0–v1.0.2** tested (both standalone dashboard and unified gateway Webapp modes). The plugin uses documented plugin, dashboard and state APIs. |
 | Python | Whatever Hermes runs (Hermes v0.23.x ships Python 3.14 here; 3.11+ is expected to work). |
 | Browser | A current Chrome, Safari, Firefox or Edge. The app is a plain ES-module page with no build step. Fully tested on Android (Chrome, installed to the home screen) and in Chrome on desktop; **not yet tested on iPhone or iPad** (see [Verified, and not](#verified-and-not)). |
 | Optional | `cryptography` + `httpx` for push; `Pillow` for image dimension checks; a Hermes-configured speech-to-text provider for dictation; Linux with a local terminal backend plus opt-in TigerVNC, `xclip`, and Chrome/Chromium for Remote Computer. |
