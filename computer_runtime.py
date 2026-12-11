@@ -151,6 +151,79 @@ def _pid_alive(pid: int | None) -> bool:
         pass
     return True
 
+def _display_number(display: str) -> str | None:
+    raw = str(display or "").strip()
+    if raw.startswith(":"):
+        num = raw[1:].split(".", 1)[0]
+        if num.isdigit():
+            return num
+    return None
+
+
+def _is_matching_xvnc_pid(pid: int, display: str, rfb_sock: Path) -> bool:
+    if pid <= 0 or pid == os.getpid() or not _pid_alive(pid):
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    argv = [arg for arg in raw.decode("utf-8", errors="ignore").split("\x00") if arg]
+    if not argv:
+        return False
+    exe_name = Path(argv[0]).name.lower()
+    if "xvnc" not in exe_name:
+        return False
+    sock_str = str(rfb_sock)
+    return sock_str in argv
+
+
+def _find_orphaned_xvnc_pids(display: str, rfb_sock: Path, lock_path: Path | None = None) -> list[int]:
+    candidates: list[int] = []
+    seen: set[int] = set()
+    if lock_path is not None:
+        try:
+            text = lock_path.read_text(encoding="utf-8", errors="ignore").strip()
+            pid = int(text) if text else 0
+            if pid > 0 and _is_matching_xvnc_pid(pid, display, rfb_sock):
+                candidates.append(pid)
+                seen.add(pid)
+        except Exception:
+            pass
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid in seen:
+                    continue
+                if _is_matching_xvnc_pid(pid, display, rfb_sock):
+                    candidates.append(pid)
+                    seen.add(pid)
+        except OSError:
+            pass
+    return candidates
+
+
+def _terminate_pid(pid: int) -> None:
+    if pid <= 0 or not _pid_alive(pid):
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                return
+        deadline = time.time() + (2.5 if sig == signal.SIGTERM else 1.0)
+        while time.time() < deadline:
+            if not _pid_alive(pid):
+                return
+            time.sleep(0.1)
+
+
 
 def _reap_if_exited(proc: subprocess.Popen[Any] | None) -> bool:
     if proc is None:
@@ -368,6 +441,35 @@ class MiniComputer:
             else:
                 self.xauth_path.touch(mode=0o600)
 
+    def _cleanup_orphaned_display(self) -> None:
+        """Terminate any orphaned Xvnc holding this display slot and remove stale X11 lock/socket files."""
+        num = _display_number(self.display)
+        lock_path = Path(f"/tmp/.X{num}-lock") if num else None
+        x11_sock = Path(f"/tmp/.X11-unix/X{num}") if num else None
+
+        orphans = _find_orphaned_xvnc_pids(self.display, self.rfb_sock, lock_path)
+        for pid in orphans:
+            log.warning("mini computer: cleaning up orphaned Xvnc pid=%s on display %s", pid, self.display)
+            _terminate_pid(pid)
+
+        # Only clear lock/socket files when no Hermes Xvnc orphan remains AND no live unrelated server owns the lock.
+        if not _find_orphaned_xvnc_pids(self.display, self.rfb_sock, lock_path):
+            lock_owner_alive = False
+            if lock_path is not None and lock_path.exists():
+                try:
+                    raw_pid = lock_path.read_text(encoding="utf-8", errors="ignore").strip()
+                    lock_pid = int(raw_pid) if raw_pid else 0
+                    lock_owner_alive = lock_pid > 0 and _pid_alive(lock_pid)
+                except Exception:
+                    lock_owner_alive = False
+            if not lock_owner_alive:
+                for stale in (lock_path, x11_sock):
+                    if stale is not None and (stale.exists() or stale.is_symlink()):
+                        try:
+                            stale.unlink()
+                        except OSError:
+                            pass
+
     def _start_sync(self) -> dict[str, Any]:
         if not self.is_supported():
             raise RuntimeError(
@@ -390,6 +492,7 @@ class MiniComputer:
         try:
             # 1. Start Xvnc if not running
             if not self.is_running():
+                self._cleanup_orphaned_display()
                 if self.rfb_sock.exists():
                     try:
                         self.rfb_sock.unlink()
@@ -603,6 +706,7 @@ class MiniComputer:
                 pass
         else:
             self._terminate_pid_file(self.xvnc_pid_path)
+        self._cleanup_orphaned_display()
         if self.rfb_sock.exists():
             try:
                 self.rfb_sock.unlink()

@@ -424,3 +424,54 @@ class ComputerRuntimeIsolationTest(unittest.TestCase):
         self.assertEqual(env["XDG_DATA_HOME"], str(comp.xdg_dir / ".local-share"))
         self.assertNotIn("OPENAI_API_KEY", env)
         self.assertNotIn("HERMES_SECRET_TOKEN", env)
+
+    def test_cleanup_orphaned_display_terminates_matching_xvnc_and_clears_stale_locks(self):
+        import computer_runtime as cr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            comp = cr.MiniComputer(data_dir=Path(tmp), display=":98")
+            lock_path = Path("/tmp/.X98-lock")
+            x11_sock = Path("/tmp/.X11-unix/X98")
+            lock_path.write_text("   999999\n", encoding="utf-8")
+            killed = []
+            calls = [0]
+
+            def fake_find(display, rfb_sock, lp=None):
+                calls[0] += 1
+                return [424242] if calls[0] == 1 else []
+
+            try:
+                with mock.patch.object(cr, "_find_orphaned_xvnc_pids", side_effect=fake_find), \
+                     mock.patch.object(cr, "_terminate_pid", side_effect=lambda pid: killed.append(pid)):
+                    comp._cleanup_orphaned_display()
+                self.assertEqual(killed, [424242])
+                self.assertFalse(lock_path.exists())
+                self.assertFalse(x11_sock.exists())
+            finally:
+                lock_path.unlink(missing_ok=True)
+                x11_sock.unlink(missing_ok=True)
+
+    def test_is_matching_xvnc_pid_ignores_other_displays_and_non_xvnc(self):
+        import computer_runtime as cr
+
+        sock = Path("/root/.hermes/data/hermes-mini/computer/rfb.sock")
+        with mock.patch.object(cr, "_pid_alive", return_value=True):
+            with mock.patch.object(Path, "read_bytes", return_value=b"/usr/bin/Xvnc\x00:22\x00-rfbunixpath\x00/root/.hermes/data/hermes-mini/computer/rfb.sock\x00"):
+                self.assertTrue(cr._is_matching_xvnc_pid(12345, ":22", sock))
+                self.assertFalse(cr._is_matching_xvnc_pid(12345, ":21", Path("/other/rfb.sock")))
+            with mock.patch.object(Path, "read_bytes", return_value=b"/usr/bin/python3\x00:22\x00"):
+                self.assertFalse(cr._is_matching_xvnc_pid(12345, ":22", sock))
+
+    def test_cleanup_preserves_lock_when_unrelated_live_server_owns_it(self):
+        import computer_runtime as cr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            comp = cr.MiniComputer(data_dir=Path(tmp), display=":97")
+            lock_path = Path("/tmp/.X97-lock")
+            lock_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            try:
+                with mock.patch.object(cr, "_find_orphaned_xvnc_pids", return_value=[]):
+                    comp._cleanup_orphaned_display()
+                self.assertTrue(lock_path.exists())
+            finally:
+                lock_path.unlink(missing_ok=True)
