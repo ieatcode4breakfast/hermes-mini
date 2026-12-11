@@ -315,7 +315,8 @@ there is no reply to show.
   keepalive, and 30-minute idle sleep. While the agent is actively using desktop or browser tools,
   a compact borderless watch-only preview also appears inline inside the active activity card—tap it
   to open the full viewer. When the latest reply used Remote Computer, a compact "Remote Computer
-  was used" bar with an Open button also appears beneath that reply until the next message.
+  was used" bar with an Open button also appears beneath that reply until the next message. Opening
+  the app URL with `?computer` launches a standalone full-tab Remote Computer page with no chat UI.
 
 ## Optional features and how they degrade
 
@@ -481,7 +482,9 @@ non-Linux hosts or remote/sandboxed terminal backends, the Remote Computer butto
 automatically. On Linux with a local terminal backend, opening Remote Computer before setup shows
 a simple opt-in card that redirects to Main Chat so your agent can install TigerVNC, `xclip`, and
 Chrome/Chromium with your approval. Once installed, opening Remote Computer auto-starts the virtual
-browser and automatically puts it to sleep after 30 minutes of inactivity.
+browser and automatically puts it to sleep after 30 minutes of inactivity. To open Remote Computer as
+a standalone full-tab page without the chat interface, sidebar, or Tools tray, append `?computer` to
+the app URL (for example, `index.html?computer`).
 
 ## Troubleshooting
 

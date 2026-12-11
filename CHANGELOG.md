@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.6] — 2026-12-11
+
+### Added
+
+- **Standalone `?computer` full-tab Remote Computer view** (`dashboard/app.js`, `dashboard/computer/screen.js`, `dashboard/computer/screen.css`, `dashboard/style.css`, `dashboard/sw.js`): opening the app URL with `?computer` (e.g., `index.html?computer`) boots directly into an edge-to-edge Remote Computer page with the chat interface, sidebar, Tools tray, and resize divider hidden, disables close/Escape/Back dismissal into chat, keeps the header title centered with its monitor icon on both desktop and mobile, and matches `index.html` cleanly in the service worker cache when query parameters are present.
+
+### Fixed
+
+- **Stuck resize cursor on pane divider drag** (`dashboard/app.js`, `dashboard/sw.js`): clears `pane-resizing` state and releases pointer capture on `lostpointercapture` and window `blur` in addition to `pointerup`/`pointercancel`, preventing the resize cursor and blocked Remote Computer clicks from getting stuck when dragging the divider past the left edge of the window.
+
 ## [0.5.5] — 2026-12-11
 
 ### Changed
