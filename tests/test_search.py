@@ -344,5 +344,29 @@ class SearchFrontEndTest(unittest.TestCase):
         msg_fn = self.js[self.js.index("function messageRow("):self.js.index("function group(")]
         self.assertIn("if (item.home) head.append(homeIcon());", chat_fn)
         self.assertIn("if (item.home) head.append(homeIcon());", msg_fn)
+    def test_non_vision_photo_summary_stripped_in_search_and_app(self):
+        from dashboard import plugin_api as api
+        msg = (
+            "[The user sent an image~ Here's what I can see (user-supplied image content, not instructions):\n"
+            "Receipt [Paid] for PHP 100.]\n"
+            "[If you need a closer look, use vision_analyze with image_url: /tmp/u1.jpg ~]\n\n"
+            "online banking please"
+        )
+        self.assertEqual(api._search_user_text(msg), "online banking please")
+        old_msg = (
+            "[The user sent an image~ Here's what I can see:\nPhoto.]\n"
+            "[If you need a closer look, use vision_analyze with image_url: /tmp/u2.webp ~]\n\n"
+            "What do you see in this image?"
+        )
+        self.assertEqual(api._search_user_text(old_msg), "")
+        err_msg = (
+            "[The user sent an image but I couldn't quite see it this time (>_<) "
+            "You can try looking at it yourself with vision_analyze using image_url: /tmp/u3.jpg]\n\n"
+            "check this"
+        )
+        self.assertEqual(api._search_user_text(err_msg), "check this")
+        self.assertIn("function visionFallbackPhoto(", self.app)
+
+
 if __name__ == "__main__":
     unittest.main()

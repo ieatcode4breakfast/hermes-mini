@@ -682,6 +682,27 @@ function nativePhoto(text, allowMissingPlaceholders = false) {
   return { text: caption === "What do you see in this image?" ? "" : caption, images, placeholders };
 }
 
+// gateway/run_inbound.py: on non-vision models, Hermes auto-analyzes each uploaded photo into a
+// text summary block plus the cached image path. Extract the path(s) and caption so the bubble
+// shows clean thumbnails instead of the raw vision description.
+const VISION_FALLBACK_BLOCK = /^(?:\[The user sent an image~ Here's what I can see(?:\s*\([^)]*\))?:\n[\s\S]*?\]\n\[If you need a closer look, use vision_analyze with image_url:\s*([^\n]+?)\s*~\]|\[The user sent an image but [^\n]*?with vision_analyze using image_url:\s*([^\n\]]+?)\])(?:\n\n|$)/;
+
+function visionFallbackPhoto(text) {
+  if (typeof text !== "string" || !text.startsWith("[The user sent an image")) return null;
+  const images = [];
+  let rest = text;
+  while (rest.startsWith("[The user sent an image")) {
+    const match = VISION_FALLBACK_BLOCK.exec(rest);
+    if (!match) break;
+    const path = (match[1] || match[2] || "").trim();
+    if (path) images.push(path);
+    rest = rest.slice(match[0].length);
+  }
+  if (!images.length) return null;
+  const caption = rest.trim();
+  return { text: caption === "What do you see in this image?" ? "" : caption, images, placeholders: 0 };
+}
+
 function savedNativePhoto(message, raw, metadata) {
   const typed = typeof metadata?.typed_ask === "string" ? metadata.typed_ask.trim() : "";
   if (!typed || !raw.startsWith(typed) || parseAbsorbedUids(message.absorbed_message_uids).length) return null;
@@ -862,9 +883,14 @@ function chatEntries(messages, { notices = false } = {}) {
       if (!raw || INTERNAL_USER_NOTICE.test(raw) || INTERNAL_USER_NOTICE.test(cleanUserSource)) continue;
     }
     // Extract native photos before the skill display flattens the text and loses the attachment boundaries.
-    const photo = message.role === "user" && raw.includes("[Image attached")
-      ? savedNativePhoto(message, raw, metadata) || nativePhoto(raw.replace(ATTACHED_CONTEXT_TAIL, "")
-        .replace(CONTEXT_WARNINGS_TAIL, "").replace(DISCORD_TRIGGERING_NOTE, "$1").trim())
+    const cleanedPhotoSource = message.role === "user"
+      ? raw.replace(ATTACHED_CONTEXT_TAIL, "").replace(CONTEXT_WARNINGS_TAIL, "").replace(DISCORD_TRIGGERING_NOTE, "$1").trim()
+      : "";
+    const photo = message.role === "user"
+      ? (raw.includes("[Image attached")
+        ? savedNativePhoto(message, raw, metadata) || nativePhoto(cleanedPhotoSource)
+        : null)
+        || (cleanedPhotoSource.startsWith("[The user sent an image") ? visionFallbackPhoto(cleanedPhotoSource) : null)
       : null;
     const images = photo ? photo.images : [];
     const files = [];

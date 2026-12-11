@@ -3470,10 +3470,37 @@ def _describe_skill_invocation(content: str) -> tuple[list[str], str] | None:
     return names, text
 
 
+VISION_FALLBACK_BLOCK_RE = re.compile(
+    r"^(?:\[The user sent an image~ Here's what I can see(?:\s*\([^)]*\))?:\n[\s\S]*?\]\n"
+    r"\[If you need a closer look, use vision_analyze with image_url:\s*[^\n]+?\s*~\]|"
+    r"\[The user sent an image but [^\n]*?with vision_analyze using image_url:\s*[^\n\]]+?\])(?:\n\n|$)"
+)
+
+
+def _strip_vision_fallback(text: str) -> str:
+    if not text.startswith("[The user sent an image"):
+        return text
+    rest = text
+    matched = False
+    while rest.startswith("[The user sent an image"):
+        m = VISION_FALLBACK_BLOCK_RE.match(rest)
+        if not m:
+            break
+        matched = True
+        rest = rest[m.end():]
+    if not matched:
+        return text
+    caption = rest.strip()
+    return "" if caption == "What do you see in this image?" else caption
+
+
 def _search_user_text(raw: str) -> str:
     """The text a user-role row draws in a user bubble, or '' when app.js chatEntries skips it."""
     stripped = LEADING_SYSTEM_NOTICE_RE.sub("", raw.lstrip()).lstrip()
     if not stripped or INTERNAL_USER_NOTICE_RE.match(stripped) or LEGACY_HEARTBEAT_RE.match(stripped):
+        return ""
+    stripped = _strip_vision_fallback(stripped)
+    if not stripped:
         return ""
     skill = _describe_skill_invocation(stripped)
     text = skill[1] if skill else stripped
