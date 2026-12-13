@@ -793,41 +793,52 @@ export function createModelPicker({
     const effortRow = node("div", "model-row model-effort");
     effortRow.append(node("span", "model-row-label", "Reasoning"));
     const effortValue = node("span", "model-effort-value");
-    // A level meter instead of a range input: five bars rising in height (low..max); none filled is Off. Tap a bar or
-    // drag across them; the title line previews the level while the finger is down and it is sent on release. The zone
-    // left of the first bar's left edge (not its middle) is Off, and tapping the only lit bar turns it off too.
+    // Stepped slider across Hermes's reasoning levels (off..max). Tap or drag anywhere along the track;
+    // the value label previews the level while the finger is down and sends it on release.
     const effort = node("div", "model-meter");
     effort.tabIndex = 0;
     effort.setAttribute("role", "slider");
     effort.setAttribute("aria-label", "Reasoning effort");
     effort.setAttribute("aria-valuemin", "0");
     effort.setAttribute("aria-valuemax", String(EFFORTS.length - 1));
-    for (let k = 1; k < EFFORTS.length; k += 1) effort.append(node("span", "model-meter-bar"));
-    const showLevel = (index) => {
-      [...effort.children].forEach((bar, k) => bar.classList.toggle("on", k < index));
-      effort.dataset.level = String(index);
-      effort.setAttribute("aria-valuenow", String(index));
-      effort.setAttribute("aria-valuetext", EFFORTS[index][1]);
+    const track = node("div", "model-meter-track");
+    const fill = node("div", "model-meter-fill");
+    const ticks = node("div", "model-meter-ticks");
+    const thumb = node("div", "model-meter-thumb");
+    const maxIndex = EFFORTS.length - 1;
+    for (let stop = 0; stop <= maxIndex; stop += 1) {
+      const tick = node("span", "model-meter-tick");
+      const pct = maxIndex > 0 ? (stop / maxIndex) * 100 : 100;
+      if (tick.style) tick.style.left = `${pct}%`;
+      tick.dataset.stop = String(stop);
+      ticks.append(tick);
+    }
+    track.append(fill, ticks, thumb);
+    effort.append(track);
+    const showLevel = (index, hasExplicit = true) => {
+      const clamped = Math.max(0, Math.min(maxIndex, index));
+      const pct = maxIndex > 0 ? (clamped / maxIndex) * 100 : 100;
+      track.style?.setProperty?.("--pct", `${pct}%`);
+      [...ticks.children].forEach((tick) => tick.classList.toggle("on", Number(tick.dataset.stop) <= clamped));
+      effort.dataset.level = String(clamped);
+      effort.setAttribute("aria-valuenow", String(clamped));
+      effort.setAttribute("aria-valuetext", hasExplicit ? EFFORTS[clamped][1] : "Default");
     };
-    // Level under the finger, measured against the bars themselves (the box is wider, for an easy target): left of the
-    // first bar is Off; otherwise the first bar whose right edge (plus half the gap) is past the finger.
     const levelAt = (x) => {
-      const bars = [...effort.children].map((bar) => bar.getBoundingClientRect());
-      if (x < bars[0].left) return 0;
-      for (let k = 0; k < bars.length; k += 1) {
-        const next = bars[k + 1];
-        if (!next || x < (bars[k].right + next.left) / 2) return k + 1;
-      }
-      return bars.length;
+      const rect = track.getBoundingClientRect();
+      if (!rect.width || maxIndex <= 0) return 0;
+      const ratio = Math.max(0, Math.min(1, (x - rect.left) / rect.width));
+      return Math.round(ratio * maxIndex);
     };
-    let drag = null; // { start, moved }
+    let drag = null; // { start }
     effort.addEventListener("pointerdown", (event) => {
       try {
         effort.setPointerCapture(event.pointerId);
       } catch {
-        /* capture is a nicety: without it the drag still works while the finger stays over the meter */
+        /* capture is a nicety: without it the drag still works while the finger stays over the slider */
       }
-      drag = { start: Number(effort.dataset.level || 0), moved: false };
+      effort.classList.add("dragging");
+      drag = { start: Number(effort.dataset.level || 0) };
       const index = levelAt(event.clientX);
       showLevel(index);
       paintChip(EFFORTS[index][0]);
@@ -835,16 +846,15 @@ export function createModelPicker({
     effort.addEventListener("pointermove", (event) => {
       if (!drag) return;
       const index = levelAt(event.clientX);
-      if (index !== Number(effort.dataset.level)) drag.moved = true;
       showLevel(index);
       paintChip(EFFORTS[index][0]);
     });
     const finish = () => {
       if (!drag) return;
-      let index = Number(effort.dataset.level || 0);
-      if (!drag.moved && index === 1 && drag.start === 1) index = 0; // tap the only lit bar: Off
+      const index = Number(effort.dataset.level || 0);
       const changed = index !== drag.start;
       drag = null;
+      effort.classList.remove("dragging");
       showLevel(index);
       if (changed) void setEffort(EFFORTS[index][0]);
       else paintChip();
@@ -875,7 +885,7 @@ export function createModelPicker({
 
     sheet.append(head, pick, addPane);
     document.body.append(scrim, sheet);
-    parts = { scrim, back, title, current, search, list, effort, effortValue, effortRow, controls, fast, fastRow, pick, addPane };
+    parts = { scrim, back, title, current, search, list, effort, showEffortLevel: showLevel, effortValue, effortRow, controls, fast, fastRow, pick, addPane };
     modal = createModalLifecycle({
       sheet,
       historyKey: "hermesMiniModel",
@@ -914,10 +924,7 @@ export function createModelPicker({
     if (!parts) return;
     const effort = isDraft() && draftEffort ? draftEffort : info.reasoning;
     const index = Math.max(0, EFFORTS.findIndex(([word]) => word === (effort || "")));
-    [...parts.effort.children].forEach((bar, k) => bar.classList.toggle("on", k < index));
-    parts.effort.dataset.level = String(index);
-    parts.effort.setAttribute("aria-valuenow", String(index));
-    parts.effort.setAttribute("aria-valuetext", effort ? EFFORTS[index][1] : "Default");
+    parts.showEffortLevel(index, Boolean(effort));
     if (parts.effortValue) parts.effortValue.textContent = effortLabel(effort) || "";
     const caps = currentCaps();
     parts.effortRow.hidden = caps ? caps.reasoning === false : false;

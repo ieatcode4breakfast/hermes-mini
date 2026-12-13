@@ -2692,28 +2692,45 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
 .model-row { display: flex; align-items: center; gap: 10px; min-height: 40px; font-size: 16px; }
 .model-row[hidden] { display: none; }
 .model-row-label { flex: 1; }
-/* Reasoning level meter: five bars rising left to right, lit in the accent up to the level. The whole 36px-tall box is
-   the touch target; the bars sit on its baseline. */
+/* Reasoning level stepped slider: slim track with discrete step ticks, accent fill, and draggable thumb. */
 .model-meter {
-  display: flex; align-items: flex-end; justify-content: flex-end; gap: 6px; height: 36px; margin-left: 0; padding: 0 4px 12px 10px;
-  box-sizing: border-box; cursor: pointer; touch-action: none; -webkit-user-select: none; user-select: none; outline: none;
+  position: relative; display: flex; align-items: center; flex: 0 0 auto; width: 132px; height: 36px;
+  margin-left: 0; padding: 0 8px; box-sizing: border-box;
+  cursor: pointer; touch-action: none; -webkit-user-select: none; user-select: none; outline: none;
 }
 .model-meter:focus-visible { border-radius: 8px; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
-.model-meter-bar {
-  flex: 0 0 auto; width: 4px; border-radius: 2px; background: color-mix(in srgb, var(--fg) 15%, transparent);
-  transform-origin: bottom;
-  transition: background-color 160ms ease, transform 180ms var(--ease-spring);
+.model-meter-track {
+  position: relative; width: 100%; height: 4px; border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 15%, transparent);
 }
-.model-meter-bar:nth-child(1) { height: 5px; }
-.model-meter-bar:nth-child(2) { height: 7px; }
-.model-meter-bar:nth-child(3) { height: 10px; }
-.model-meter-bar:nth-child(4) { height: 12px; }
-.model-meter-bar:nth-child(5) { height: 15px; }
-.model-meter-bar.on {
+.model-meter-fill {
+  position: absolute; left: 0; top: 0; bottom: 0; width: var(--pct, 0%); border-radius: 999px;
   background: var(--accent);
-  transform: scaleY(1.06);
+  transition: width 140ms var(--ease-spring);
 }
-@media (prefers-reduced-motion: reduce) { .model-meter-bar { transition: none; } }
+.model-meter-ticks { position: absolute; inset: 0; pointer-events: none; }
+.model-meter-tick {
+  position: absolute; top: 50%; width: 8px; height: 8px; border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 26%, var(--bg));
+  transform: translate(-50%, -50%);
+  transition: background-color 140ms ease;
+}
+.model-meter-tick.on { background: var(--accent); }
+.model-meter-thumb {
+  position: absolute; top: 50%; left: var(--pct, 0%); width: 16px; height: 16px; border-radius: 999px;
+  background: var(--accent); border: 2px solid var(--bg);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transform: translate(-50%, -50%);
+  transition: left 140ms var(--ease-spring), transform 140ms var(--ease-spring), box-shadow 140ms ease;
+  pointer-events: none;
+}
+.model-meter.dragging .model-meter-fill,
+.model-meter.dragging .model-meter-thumb { transition: none; }
+.model-meter.dragging .model-meter-thumb {
+  transform: translate(-50%, -50%) scale(1.16);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 22%, transparent), 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+@media (prefers-reduced-motion: reduce) { .model-meter-fill, .model-meter-tick, .model-meter-thumb { transition: none; } }
 .model-switch { width: 20px; height: 20px; accent-color: var(--accent); cursor: pointer; }
 /* Key form at the provider names' scale (12px): small label, a 32px field and a 32px pill. */
 .provider-form { display: flex; align-items: flex-end; gap: 8px; padding: 0 12px 10px; }
@@ -2765,7 +2782,7 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
   .audio-bar, .audio-play, .audio-down { transition: none; }
   .audio-card.loading-meta .audio-bar { animation: none; }
   .avatar, .media-img, .file-attach, .menu-icon, .jump-latest, .push-btn, .theme-switch button { transition: none; }
-  .fab:hover, .btn:hover:not(:disabled), .send:hover:not(:disabled), .approval-tab:active, .model-tab:active, .media-img:hover, .file-attach:hover:not(:disabled), .menu-item:hover .menu-icon, .push-btn:active, .model-meter-bar.on { transform: none; }
+  .fab:hover, .btn:hover:not(:disabled), .send:hover:not(:disabled), .approval-tab:active, .model-tab:active, .media-img:hover, .file-attach:hover:not(:disabled), .menu-item:hover .menu-icon, .push-btn:active { transform: none; }
 }
 
 /* Schedule mentions in the draft (app.js syncMentions): a layer behind the (transparent) textarea with the same box and
